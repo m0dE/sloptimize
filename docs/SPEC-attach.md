@@ -180,6 +180,11 @@ detect (always on) → classify+attribute → deliver ┬→ agent   (push: wake
   frames" and shows what it logged, never "is the runtime running?".
 - **Same-named methods apart**, at stop (SPEC §3.21): `Car.update`, not
   three costs in one `update` row.
+- **Sustained low fps from navigation**, with its recovery and what
+  overlapped it (SPEC §3.22): `sloptimize incidents --launch <url>`, and
+  under every attach for the first 120 s (`--no-incidents`: off). Embedded
+  games included, in the page's process or their own
+  (test/incidents-e2e.mjs).
 - **A launcher of your own**: `attach --exec "<cmd>"` instead of
   `--launch <url>` — `{port}`, `{tmp}` (a fresh data dir, removed after),
   `{value}` (a sweep level), `{commit}` (a timeline step); the process

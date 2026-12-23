@@ -14,6 +14,7 @@ import { mintSession } from './cloud-sink.js';
 import { createRunFold, hotLines } from './runs.js';
 import { createTickLog } from './ticks.js';
 import { findCadences, periodText } from './periodic.js';
+import { createIncidentLog, glOverlaps, isGLWrapper, incidentSummary, verdictText } from './incidents.js';
 import { enclosingClasses, sharedNames, qualifiedName } from './qualify.js';
 
 /** M-A1 — incident identity. One CAUSE investigates once: cluster key is the
@@ -63,7 +64,8 @@ export function topFramesFromProfile(profile, limit = 5) {
   eachSample(asParts(profile), (n, us, prof) => {
     if (!n) return;
     const f = n.callFrame ?? {};
-    if (NOT_NAMED.has(f.functionName)) return;
+    // A timer around a native call is never an application leaf to cluster.
+    if (NOT_NAMED.has(f.functionName) || isGLWrapper(f)) return;
     const line = (f.lineNumber ?? 0) + 1;
     // The column too: a minified bundle has every function on line 1, many
     // of them `e` or anonymous — one row each, as the run fold keys them.
@@ -245,6 +247,8 @@ const WORKER_TICKS_SRC = `(() => { if (globalThis.__sloptimizeTickMs) return;
     b.n++; b.ms += v; if (v > b.max) b.max = v; const k = v < 10 ? Math.round(v * 10) / 10 : v < 200 ? Math.round(v) : 200 + Math.round((v - 200) / 10) * 10; b.hist[k] = (b.hist[k] || 0) + 1; };
   globalThis.__sloptimizeTakeTicks = () => { const o = { n: b.n, ms: b.ms, maxMs: b.max, hist: b.hist }; b = { n: 0, ms: 0, max: 0, hist: {} }; return o; };
 })()`;
+/** The page's time since the epoch, on its monotonic clock. */
+const EPOCH_NOW = 'performance.timeOrigin + performance.now()';
 /** A clock mapping is kept only when both reads fell within this. */
 export const CLOCK_MAX_ERROR_MS = 10;
 /** Chunks held for slicing: a frame spans at most the chunk it ended in and
@@ -293,6 +297,9 @@ export const SOFTWARE_GPU = /swiftshader|llvmpipe|softpipe|software|basic render
  *   session (flat mode). Given, the page's workers are auto-attached and profiled too (SPEC §3.18):
  *   each its own thread in the run file. Absent (or `workers: false`), the page alone, as before.
  * @param {boolean} [opts.workers]           default true when sendTo is given
+ * @param {{windowMs?:number, source?:string, frame?:string, belowFps?:number}} [opts.incidents]  the incident timeline
+ *   (SPEC §3.22), analysed at stop into incidents/<session>.json. `source` is the injected recorder: given, an
+ *   out-of-process iframe gets it (and a sampler) too — without it such a frame is released untouched. Absent: off.
  * @param {()=>number} [opts.now]             wall clock, for records without an `at`
  * @param {Function} [opts.setTimeout] @param {Function} [opts.clearTimeout]  injectable for tests
  */
@@ -312,6 +319,7 @@ export function createIncidentPipeline(opts) {
     return rec;
   };
   if (typeof send !== 'function') throw new Error('createIncidentPipeline: send is required');
+  const light = !!opts.incidents?.light;
   const samplingIntervalUs = opts.samplingIntervalUs ?? SAMPLING_INTERVAL_US;
   const floorMs = opts.attributeFloorMs ?? ATTRIBUTE_FLOOR_MS;
   const cooldownMs = opts.attributeCooldownMs ?? ATTRIBUTE_COOLDOWN_MS;
@@ -325,13 +333,13 @@ export function createIncidentPipeline(opts) {
   // The whole run's samples (runs.js): every chunk is folded before it is
   // dropped, credited to the phase the page was last heard in. Written at
   // most every RUN_WRITE_MS and always on stop — a crash loses seconds.
-  const run = opts.runs === false ? null : createRunFold({ session, build, intervalUs: samplingIntervalUs });
+  const run = light || opts.runs === false ? null : createRunFold({ session, build, intervalUs: samplingIntervalUs });
   // What this run is measured UNDER (conditions.js): the instrument and its
   // settings from here, the display/device/GPU from the page's `conditions`
   // records. Kept in the run file and written to the ledger on every change,
   // so compare and check can refuse two runs that do not compare.
   const coverage = opts.coverage === true;
-  const conditions = { v: 1, instrument: 'attach', mode: coverage ? 'coverage' : 'timing', ...(coverage ? {} : { sampler: { intervalUs: samplingIntervalUs } }), ...(opts.conditions ?? {}) };
+  const conditions = { v: 1, instrument: 'attach', mode: light ? 'light' : coverage ? 'coverage' : 'timing', ...(coverage || light ? {} : { sampler: { intervalUs: samplingIntervalUs } }), ...(opts.conditions ?? {}) };
   if (regime !== 'unknown') conditions.regime = regime;
   const heapOpts = opts.heap ?? {};
   if (heapOpts.gc || heapOpts.snapshots) conditions.soak = { ...(heapOpts.gc ? { forcedGc: true } : {}), ...(heapOpts.snapshots ? { heapSnapshots: true } : {}) };
@@ -345,6 +353,49 @@ export function createIncidentPipeline(opts) {
   // The sim's per-tick digests (SPEC §3.16): their own file, never the ledger.
   let tickLog = null;
   const ticks = () => (tickLog ??= createTickLog({ dir, session, build, drive: conditions.drive }));
+  // The incident timeline (SPEC §3.22): raw rows and chunks for the first
+  // seconds of each navigation, analysed at stop.
+  const incidents = opts.incidents && !coverage ? createIncidentLog({ intervalMs: samplingIntervalUs / 1000, ...opts.incidents }) : null;
+  const incidentPath = join(dir, 'incidents', `${session.replace(/[^\w.-]/g, '_')}.json`);
+  function writeIncidents(positions) {
+    if (!incidents) return null;
+    try {
+      const r = incidents.result({ now: now(), positions });
+      mkdirSync(join(dir, 'incidents'), { recursive: true });
+      writeFileSync(incidentPath, JSON.stringify({ v: 1, session, ...(build ? { build } : {}), at: new Date(now()).toISOString(), regime, ...r }));
+      return r;
+    } catch (e) { log(`incident timeline not written: ${e?.message ?? e}`); return null; }
+  }
+  /** The last rows of every frame (the page's own flush is doStop's), all at
+   *  once and bounded: a frame that is gone or blocked keeps what it sent. */
+  async function flushFrames() {
+    const others = incidents.docs.filter((d) => !d.top && d.ctx !== undefined && d.end === undefined);
+    await within(Promise.all(others.map((d) => (d.sid ? (m, p) => sendTo(d.sid, m, p) : send)('Runtime.evaluate',
+      { expression: 'globalThis.__sloptimizeFlush && globalThis.__sloptimizeFlush()', contextId: d.ctx, silent: true }).catch(() => {}))), 1000);
+    await within(chain, 1000);
+  }
+  /** `p`, or undefined after `ms`. */
+  function within(p, ms) {
+    let t;
+    return Promise.race([p, new Promise((r) => { t = setT(r, ms); t?.unref?.(); })]).catch(() => {}).finally(() => clearT(t));
+  }
+  /** Script positions the sampler could not give: read off the source, by character. */
+  async function placeScripts(result) {
+    const want = new Set();
+    for (const d of incidents.docs) for (const [, , , , , list] of d.loaf) for (const s of list) if (s[6] >= 0 && s[4] && s[4] !== d.url) want.add(`${s[4]}\t${s[6]}`);
+    const open = result?.boots.some((b) => [b.boot, ...b.incidents].some((x) => x?.evidence?.measured.scripts.some((s) => !s.line && s.char >= 0)));
+    if (!open || !want.size) return null;
+    const positions = new Map(), text = new Map(), deadline = Date.now() + 1500;
+    for (const key of [...want].slice(0, 200)) {
+      const [url, char] = key.split('\t');
+      if (!text.has(url)) text.set(url, text.size < 8 && Date.now() < deadline ? await sourceOf(url, 700) : null);
+      const src = text.get(url);
+      if (!src || +char > src.length) continue;
+      const before = src.slice(0, +char), nl = before.lastIndexOf('\n');
+      positions.set(key, { line: before.split('\n').length, col: before.length - nl - 1 });
+    }
+    return positions;
+  }
   let pagePhase, runWrittenAt = -Infinity;
   // Phase edges on the page clock, [t, phase from t on], from closed spans.
   const edges = [];
@@ -432,7 +483,8 @@ export function createIncidentPipeline(opts) {
   // Anything else that auto-attaches (an out-of-process iframe) is released
   // untouched: a paused target the attach forgot is a hung page.
   const sendTo = typeof opts.sendTo === 'function' && opts.workers !== false && !coverage ? opts.sendTo : null;
-  const workers = new Map();   // sessionId → { name }
+  const workers = new Map();   // sessionId → { name, frame? } — `frame`: an out-of-process iframe's main thread
+  const MAX_FRAMES = 8;
   let workerChain = Promise.resolve(), workerTimer = null, workerRestartMs = 0;
   let closing = false;   // stop() began: a worker attaching now is released, never started
   const WORKER_TYPES = new Set(['worker', 'shared_worker']);
@@ -446,10 +498,25 @@ export function createIncidentPipeline(opts) {
   }
   async function attachWorker({ sessionId, targetInfo = {}, waitingForDebugger }) {
     try {
-      if (!WORKER_TYPES.has(targetInfo.type) || !profiling || closing) return;
+      // An iframe in its own process is where an embedded game runs: it gets
+      // the recorder before its first script, and a sampler of its own whose
+      // chunks go to the incident timeline only (the run file stays the
+      // page's and its workers').
+      const frame = targetInfo.type === 'iframe' && !!incidents && !!opts.incidents.source && [...workers.values()].filter((w) => w.frame).length < MAX_FRAMES;
+      if (!(WORKER_TYPES.has(targetInfo.type) || frame) || (light ? !frame : !profiling) || closing) return;
       const to = (m, p) => sendTo(sessionId, m, p);
+      if (frame) {
+        await to('Runtime.enable'); await to('Page.enable');
+        await to('Runtime.addBinding', { name: '__sloptimizeEmit' });
+        await to('Page.addScriptToEvaluateOnNewDocument', { source: opts.incidents.source });
+        if (light) {
+          workers.set(sessionId, { frame });
+          await to('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+          return;
+        }
+      }
       // Before its first instruction: the sim's tick marks have somewhere to go.
-      try { await to('Runtime.evaluate', { expression: WORKER_TICKS_SRC, silent: true }); } catch { /* marks unavailable */ }
+      if (!frame) { try { await to('Runtime.evaluate', { expression: WORKER_TICKS_SRC, silent: true }); } catch { /* marks unavailable */ } }
       await to('Profiler.enable');
       await to('Profiler.setSamplingInterval', { interval: samplingIntervalUs });
       // A worker's heap is walked on every profiler start too (header:
@@ -460,13 +527,14 @@ export function createIncidentPipeline(opts) {
       try { await sendTo(sessionId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); } catch { /* not supported here */ }
       const name = threadName(targetInfo);
       if (closing) { try { await sendTo(sessionId, 'Profiler.stop'); } catch { /* gone */ } return; }
-      workers.set(sessionId, { name, anchor: anchorT });
+      workers.set(sessionId, { name, anchor: anchorT, frame });
+      armWorkers();
+      if (frame) { log('profiling an iframe in its own process'); return; }
       log(`profiling ${name}`);
       // The run is now measured with a sampler in the worker too: a
       // condition (a worker-profiled run does not compare with a page-only one).
       conditions.sampler = { ...(conditions.sampler ?? {}), workers: [...new Set([...(conditions.sampler?.workers ?? []), name.replace(/#\d+\]$/, ']')])].sort() };
       writeConditions();
-      armWorkers();
     } catch (e) { log(`worker ${targetInfo.url ?? sessionId} not profiled: ${e?.message ?? e}`); }
     finally {
       if (waitingForDebugger) { try { await sendTo(sessionId, 'Runtime.runIfWaitingForDebugger'); } catch { /* gone */ } }
@@ -482,13 +550,19 @@ export function createIncidentPipeline(opts) {
         const calls = [sendTo(sid, 'Profiler.stop').then((r) => { tStop = performance.now(); return r; }),
           ...(final ? [] : [sendTo(sid, 'Profiler.start').then((r) => { tStart = performance.now(); return r; })]),
           // The window's tick marks ride the same batch: no extra wait on the worker's task.
-          sendTo(sid, 'Runtime.evaluate', { expression: 'globalThis.__sloptimizeTakeTicks ? globalThis.__sloptimizeTakeTicks() : null', returnByValue: true, silent: true }).catch(() => null)];
+          // An iframe answers with the time instead: its own clock, mapped onto its own sampler.
+          sendTo(sid, 'Runtime.evaluate', { expression: w.frame ? EPOCH_NOW : 'globalThis.__sloptimizeTakeTicks ? globalThis.__sloptimizeTakeTicks() : null', returnByValue: true, silent: true }).catch(() => null)];
         let timer;
         const res = await Promise.race([Promise.all(calls), new Promise((r) => { timer = setT(() => r(null), WORKER_STOP_MS); timer?.unref?.(); })]).catch(() => null);
         clearT(timer);
         const profile = res?.[0]?.profile;
-        if (profile) foldChunk(profile, w.name, sid);
-        const marks = res?.at(-1)?.result?.value;
+        const marks = w.frame ? null : res?.at(-1)?.result?.value;
+        if (w.frame && profile) {
+          // The stop ended just before the read: right to within the restart between them.
+          const at = res.at(-1)?.result?.value;
+          if (typeof at === 'number' && (final || tStart - tStop <= 2 * CLOCK_MAX_ERROR_MS)) incidents.clock(sid, profile.endTime / 1000 - at);
+        } else if (profile) foldChunk(profile, w.name, sid);
+        incidents?.chunk(profile, { sid, name: w.name, kind: w.frame ? 'main' : 'worker' });
         if (run && marks?.n > 0) run.addThreadTicks(pagePhase, w.name, marks);
         if (res && !final) {
           const ms = Math.max(0, tStart - tStop);
@@ -612,7 +686,8 @@ export function createIncidentPipeline(opts) {
       scriptStarts.set(`${sessionId ?? ''}:${params.scriptId}`, [params.startLine ?? 0, params.startColumn ?? 0]);
     }
     if (sendTo && method === 'Target.attachedToTarget' && params?.sessionId) { void attachWorker(params); return; }
-    if (sendTo && method === 'Target.detachedFromTarget' && params?.sessionId) { workers.delete(params.sessionId); return; }
+    if (sendTo && method === 'Target.detachedFromTarget' && params?.sessionId) { if (workers.get(params.sessionId)?.frame) incidents.gone(params.sessionId); workers.delete(params.sessionId); return; }
+    if (incidents && method === 'Runtime.executionContextDestroyed') incidents.gone(sessionId, params?.executionContextId);
     if (method === 'HeapProfiler.addHeapSnapshotChunk' && snapshot && typeof params?.chunk === 'string') {
       appendFileSync(snapshot.path, params.chunk);
       snapshot.bytes += params.chunk.length;
@@ -706,14 +781,16 @@ export function createIncidentPipeline(opts) {
       snapTimer?.unref?.();
     }
     if (coverage) { await startCoverage(); return; }
-    await send('Profiler.enable');
-    await send('Profiler.setSamplingInterval', { interval: samplingIntervalUs });
-    // The anchor first: its start is the one heap walk of the session.
-    await anchorPage();
-    await send('Profiler.start');
-    profiling = true;
-    arm();
-    armAnchor();
+    if (!light) {
+      await send('Profiler.enable');
+      await send('Profiler.setSamplingInterval', { interval: samplingIntervalUs });
+      // The anchor first: its start is the one heap walk of the session.
+      await anchorPage();
+      await send('Profiler.start');
+      profiling = true;
+      arm();
+      armAnchor();
+    }
     if (sendTo) {
       try { await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); }
       catch (e) { log(`workers not profiled: ${e?.message ?? e}`); }
@@ -725,6 +802,8 @@ export function createIncidentPipeline(opts) {
   async function doStop() {
     closing = true;
     disarm();
+    // First what is known now: a page blocked for good never answers what follows.
+    writeIncidents();
     // The page's buffered ticks and open span, before anything stops: the
     // records cross the binding ahead of the reply, and the chain writes them.
     if (!coverage) {
@@ -733,18 +812,25 @@ export function createIncidentPipeline(opts) {
       let timer;
       await Promise.race([chain.catch(() => {}), new Promise((r) => { timer = setT(r, WORKER_STOP_MS); timer?.unref?.(); })]);
       clearT(timer);
+      if (incidents) await flushFrames();
     }
     if (snapTimer !== null) { clearT(snapTimer); snapTimer = null; }
     if (heapOpts.snapshots) await (chain = chain.then(() => takeSnapshot('end')).catch(() => {}));
     if (coverage && !coverageTaken) { coverageTaken = true; await writeCoverage(); }
     if (anchorTimer !== null) { clearT(anchorTimer); anchorTimer = null; }
     if (workerTimer !== null) { clearT(workerTimer); workerTimer = null; }
-    if (workers.size) await rotateWorkers(true);
-    if (!profiling) { writeRun(true); return; }
+    if (!light && workers.size) await rotateWorkers(true);
+    if (!profiling) { writeRun(true); writeIncidents(); return; }
     profiling = false;
     try {
-      const { profile } = await send('Profiler.stop') ?? {};
+      // A short run may never have rotated: its clock is read here instead.
+      const reads = incidents?.top && clock === null ? [pageNow()] : null;
+      const stopped = send('Profiler.stop');
+      if (reads) reads.push(pageNow());
+      const { profile } = await stopped ?? {};
+      if (reads) mapClock(profile, ...await Promise.all(reads));
       foldChunk(profile);
+      incidents?.chunk(profile);
       if (profile?.samples) held.push(profile);
     } catch { /* target gone */ }
     try { resolveGated(true); } catch (e) { log(`hitch pattern not written: ${e?.message ?? e}`); }
@@ -755,6 +841,11 @@ export function createIncidentPipeline(opts) {
     // The run is written first: a caller that stops waiting must not lose it.
     run?.setRecorder(recorderJSON());
     writeRun(true);
+    if (incidents) {
+      const r = writeIncidents(), positions = await placeScripts(r).catch(() => null);
+      if (positions?.size) writeIncidents(positions);
+      for (const x of r?.boots.at(-1)?.incidents ?? []) log(`SLOW ${incidentSummary(x)} — ${verdictText(x.evidence)}`);
+    }
     if (opts.qualify !== false) {
       try { if (await qualifyFns(Date.now() + 3000)) writeRun(true); } catch (e) { log(`function names not qualified: ${e?.message ?? e}`); }
     }
@@ -849,9 +940,7 @@ export function createIncidentPipeline(opts) {
       if (reads) {
         clockTries++;
         const [before, after] = await Promise.all(reads);
-        if (before !== undefined && after !== undefined && after - before <= 2 * CLOCK_MAX_ERROR_MS && typeof profile?.endTime === 'number') {
-          clock = { offsetMs: profile.endTime / 1000 - (before + after) / 2, errMs: +((after - before) / 2).toFixed(2) };
-        }
+        mapClock(profile, before, after);
       }
       if (profile?.samples) {
         held.push(profile);
@@ -860,9 +949,15 @@ export function createIncidentPipeline(opts) {
         while (held.length > KEEP_CHUNKS && n > KEEP_SAMPLES) n -= held.shift().samples.length;
       }
       foldChunk(profile);
+      incidents?.chunk(profile);
       try { resolveGated(); } catch (e) { log(`hitch pattern skipped: ${e?.message ?? e}`); }
       return profile;
     } catch { return null; }
+  }
+  function mapClock(profile, before, after) {
+    if (before === undefined || after === undefined || after - before > 2 * CLOCK_MAX_ERROR_MS || typeof profile?.endTime !== 'number') return;
+    clock = { offsetMs: profile.endTime / 1000 - (before + after) / 2, errMs: +((after - before) / 2).toFixed(2) };
+    if (incidents?.top) incidents.clock('', clock.offsetMs - incidents.top.timeOrigin);
   }
   /** Book one restart's cost; an expensive one is re-anchored once, and
    *  the rotations back off to the budget (header: restart). */
@@ -941,15 +1036,43 @@ export function createIncidentPipeline(opts) {
   // profiler rotation (and the trace hook), and a second hitch arriving
   // meanwhile must not overtake it — the ledger's order is the page's order.
   let chain = Promise.resolve();
-  function onRecord(rec) {
-    const run = () => handle(rec);
+  function onRecord(rec, from = {}) {
+    const run = () => handle(rec, from);
     // A failed write (disk full, dir removed) is logged, never an unhandled
     // rejection: attach calls this with `void`, and the next record must run.
     chain = chain.then(run, run).catch((e) => log(`record dropped: ${e?.message ?? e}`));
     return chain;
   }
 
-  async function handle(rec) {
+  /** Which document a record came from decides how it is read (SPEC §3.22):
+   *  an embedded game and the page around it both run the recorder. A child
+   *  frame's stamps move onto the page's clock; and once a child frame of the
+   *  same thread is the one drawing, the page's copy of each stall — and any
+   *  frame's window that drew nothing — is not a second measurement.
+   *  @returns {boolean} drop it */
+  function placeRecord(rec, from) {
+    const doc = incidents?.docAt(from.sid, from.ctx), top = incidents?.top;
+    if (!doc) return false;
+    // Join on the emitting document's clock before shifting iframe spans.
+    if (rec.type === 'hitch' && rec.frameSpan?.length === 2) {
+      const hit = glOverlaps(doc, ...rec.frameSpan)[0];
+      if (hit) rec.glOverlap = { fn: hit.fn, overlapMs: hit.overlapMs };
+    }
+    if (!doc.top && !from.sid && top) {
+      const by = doc.timeOrigin - top.timeOrigin, move = (t) => +(t + by).toFixed(1);
+      if (Array.isArray(rec.frameSpan)) rec.frameSpan = rec.frameSpan.map(move);
+      if (rec.type === 'phase-span') for (const k of ['t0', 't1']) if (typeof rec[k] === 'number') rec[k] = move(rec[k]);
+    }
+    if (incidents.draws(doc)) return false;
+    const game = incidents.docs.find((d) => d !== doc && incidents.draws(d));
+    if (!game) return false;
+    return rec.type === 'profile' || ((rec.type === 'hitch' || rec.type === 'pacing') && game.sid === doc.sid);
+  }
+
+  async function handle(rec, from = {}) {
+    if (rec.type === 'incident-log') { incidents?.add(rec); return; }
+    if (rec.type === 'armed') incidents?.armed(rec, from);
+    else if (placeRecord(rec, from)) return;
     stamp(rec);
     if (rec.type === 'conditions') {
       // The page's half — display cadence, device, GPU — merged into the
@@ -970,14 +1093,14 @@ export function createIncidentPipeline(opts) {
     if (typeof rec.phase === 'string' && rec.type !== 'phase-span' && rec.type !== 'hitch') pagePhase = rec.phase;
     // A closed span is a phase EDGE on the page clock (header: a hitch's own
     // samples): every chunk is credited to its phases by sample time.
-    if (rec.type === 'phase-span' && !rec.open && typeof rec.t0 === 'number' && typeof rec.t1 === 'number') {
+    if (rec.type === 'phase-span' && !from.sid && !rec.open && typeof rec.t0 === 'number' && typeof rec.t1 === 'number') {
       if (!edges.some((e) => e[0] === rec.t0)) edges.push([rec.t0, rec.phase]);
       edges.push([rec.t1, rec.next ?? undefined]);
       edges.sort((x, y) => x[0] - y[0]);
       if (edges.length > 64) edges.splice(0, edges.length - 64);
     }
     // A new document has its own time origin: map its clock afresh.
-    if (rec.type === 'armed') {
+    if (rec.type === 'armed' && rec.top !== false && !from.sid) {
       clock = null; clockTries = 0; held.length = 0; edges.length = 0; reanchored = false;
       for (const g of gatedRecent) if (g.slice === undefined) g.slice = null;   // the old document's clock
       // The old document's scripts are gone with it (workers keep theirs).
@@ -1018,6 +1141,12 @@ export function createIncidentPipeline(opts) {
       // to end. (A page whose sampler is not running at all still mints an
       // unattributed cluster below: that is a mode, not a rate.)
       const t = Number.isFinite(Date.parse(rec.at)) ? Date.parse(rec.at) : now();
+      // Another process's stall: the page's sampler saw none of it.
+      if (from.sid) {
+        rec.topFrames = []; rec.profileWindow = 'none'; rec.unattributed = 'other-process';
+        appendFileSync(join(dir, 'perf.jsonl'), JSON.stringify(rec) + '\n');
+        return;
+      }
       // A long frame skips the cooldown only when a restart is a small part
       // of it: a rotation must never be the cause of the next (header).
       const long = rec.frameMs >= longFrameMs && rec.frameMs >= 10 * restartMs;
@@ -1091,7 +1220,11 @@ export function createIncidentPipeline(opts) {
         rec.cluster = { key, count: 1, new: true };
         // The PUSH edge: only a NEW cause reaches stdout (the agent's wake
         // line) — M-A1's exit criterion made mechanical.
-        log(`INCIDENT ${key} — ${rec.frameMs}ms, top: ${top ?? 'unattributed'}`);
+        const gl = rec.glOverlap;
+        const detail = gl ? `${gl.fn} overlaps ${gl.overlapMs}ms wall (synchronous call, GPU cause unknown)`
+          : top ? `${guess === 'shader-compile' ? 'creation entry point' : 'sampled lead'}: ${top}`
+            : incidents ? 'no sampled lead' : 'top: unattributed';
+        log(`INCIDENT ${key} — ${rec.frameMs}ms, ${detail}`);
         if (opts.onNewCluster) { try { await opts.onNewCluster(rec, key); } catch (e) { rec.hookError = String(e?.message ?? e); } }
       }
       appendFileSync(join(dir, 'perf.jsonl'), JSON.stringify(rec) + '\n');
@@ -1103,5 +1236,5 @@ export function createIncidentPipeline(opts) {
     if (rec.type === 'armed') log(`recorder armed in page: ${rec.url}`);
   }
 
-  return { onRecord, onEvent, clusters, start, stop, get regime() { return regime; }, conditions, session, build };
+  return { onRecord, onEvent, clusters, start, stop, incidentPath: incidents ? incidentPath : null, get regime() { return regime; }, conditions, session, build };
 }

@@ -24,6 +24,7 @@
 // them, and the catalogue would say the session's worst frame was 92 ms.
 
 import { classifyHitch } from './classify.js';
+import { slowBar, slowIntervals } from './slow-intervals.js';
 import { framePacing, pacingMoved } from './cadence.js';
 
 const RING = 600;                 // ~10s at 60fps (SPEC §3.1)
@@ -323,6 +324,23 @@ export function createRecorder(opts = {}) {
       if (meta.world) mark.world = meta.world;
       records.push(minted(mark));
       return mark;
+    },
+
+    /**
+     * Sustained low-fps intervals still in the ring (SPEC §3.22): when each
+     * began, its worst frame, and when the rate held again. Times are the
+     * recorder's `now()`. Asked for, never minted: a hitch is one frame, and
+     * a slow startup may hold none. No cause here — attach has the sampler.
+     */
+    incidents() {
+      const segs = [[]];
+      for (let i = count - 1; i >= 0; i--) {
+        const idx = prevIdx(i), to = atLane[idx];
+        if (pausedLane[idx]) segs.push([]); else segs.at(-1).push({ from: to - lanes.frameMs[idx], to });
+      }
+      const { barFps } = slowBar(segs);
+      return segs.flatMap((s) => slowIntervals(s, barFps)).map(({ recovered, frames, ...x }) => ({ ...x,
+        status: recovered ? 'recovered' : 'unresolved', fps: +(frames * 1000 / (x.to - x.from)).toFixed(1), barFps }));
     },
 
     /** Append an externally built incident (errors, host-detected events). Same session cap as hitches. */

@@ -313,6 +313,80 @@ target goes away.
 Limits, stated: Chromium-only; minified bundles attribute to minified names
 unless you serve sourcemaps; entity-level attribution needs tier 1+.
 
+## What blocked the start, and when it recovered
+
+A startup that runs at 7 fps for three seconds may hold no hitch at all:
+its frames are each under the absolute bar, and together they are the
+median. One command records from navigation and prints the timeline — no
+notes, no keyframes, no trace:
+
+```bash
+npx sloptimize incidents --launch http://localhost:3000 --headless [--duration 15] [--map dist/game.js.map]
+```
+
+```
+http://localhost:3000/game.html — iframe (own process), chosen because it draws the most frames
+  fps by second: 40 7 5 10 60 55 60
+  INCIDENT 1  0.91 s → recovered at 3.96 s (3.05 s)
+     fps: before 48.8 · during 6.6 · after 58.3
+     worst gap: 450 ms at 2.01 s–2.46 s, mostly terrainHandoff src/terrain.ts:18 (~418 ms)
+     → main-thread JavaScript (~85%), most of it in terrainHandoff under gameLoop
+     main thread, SAMPLED (an estimate; these rows add up to the interval):
+       1. ~2.52 s 83%  src/terrain.ts:18 terrainHandoff ← gameLoop src/main.ts:34
+       other JS ~87 ms · native/unnamed ~59 ms · GC ~351 ms · idle ~7 ms · recorder ~7 ms · unsampled 20 ms
+     MEASURED (the same time seen again — do not add to the above): long frames 3.03 s, of it scripts 3.01 s, …
+```
+
+It finds the game inside an embedding page, in its own process or not
+(`--frame <part of its URL>` overrides the choice), and says when the tab
+was hidden, when the page animated but the game did not draw, and when it
+cannot name a cause. `sloptimize incidents` alone reprints the last
+timeline (above: abridged, file names illustrative). A plain `attach` keeps the same timeline for the first 120 s
+after each navigation (`--no-incidents` turns it off) and `report` prints
+its one-line summary. It all stays in `.sloptimize/incidents/` (SPEC §3.22).
+
+### Verify a startup change locally
+
+Set `GAME_URL` to the local host page that embeds the game. In Bash, use a
+fresh profile for each cold launch. The wrapper keeps the Chrome flags and
+window size fixed, including the path that determines `navigator.webdriver`.
+
+```bash
+runs=$(mktemp -d)
+export SLOPTIMIZE_BROWSER="$runs/chrome"
+cat > "$SLOPTIMIZE_BROWSER" <<'SH'
+#!/bin/sh
+exec /usr/bin/chromium --user-data-dir="$(mktemp -d)" --window-size=1280,800 "$@"
+SH
+chmod +x "$SLOPTIMIZE_BROWSER"
+capture_startup() {
+  node bin/sloptimize.mjs incidents --launch "${GAME_URL:?set GAME_URL}" \
+    --headless --port 19439 --duration 15 --dir "$runs" --json "${@:2}" > "$runs/$1.json"
+}
+capture_startup before-light --light
+capture_startup before-full
+capture_startup before-16 --below-fps 16
+echo "$runs"
+```
+
+Repeat with `after-` labels against the changed build. Alternate build order
+over several pairs. Hold input, scene, cache policy, Chrome version, renderer
+and machine load fixed. Check `boots[-1]` for the same `doc`, `viewport`,
+`webdriver`, `captureMode` and `barFps`. Compare `perSecond`, `drawFrames`,
+incident bounds, `worst.ms` and `status` within each mode. Use a common explicit
+bar if the automatic bars differ. A static menu with sparse draws can only
+establish browser cadence. For observer cost, alternate plain, light and
+full under identical launch flags and measure the same in-page rAF counter
+in all three. Software rendering results apply only to that setup.
+
+Light skips CPU profiling and slow GL probes while retaining frame selection,
+draw counts and browser timings. Use full to inspect `slowWebGL` even before
+the first frame. Follow the first available stack location and look for
+`evidence.measured.scripts[].overlappingSamples.top[].via` in the incident.
+Only use matching source maps. An entry point or idle sample alone leaves
+the cause open. See `confidence`, `limitations` and `diagnostics` before
+proposing a fix.
+
 ## Higher fidelity: the in-page feed (tier 1)
 
 One call per frame from wherever your loop already reads `renderer.info`:

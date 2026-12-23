@@ -104,6 +104,65 @@ function readThree() {
 const gpu = { draws: 0, triangles: 0, creates: 0, uploadKB: 0 };
 let sessionCreates = 0;
 
+// ── The incident timeline's raw half (SPEC §3.22) ──────────────────────────
+// Every frame's stamp, long animation frames, marks, phase and visibility
+// changes for the first `incidentMs` after navigation, sent in half-second
+// batches to the node side, which finds the slow intervals and what overlaps
+// them. A push per frame while the window is open, nothing after. Each
+// document says who it is: an embedded game and the page around it both run
+// this, on two clocks.
+const light = typeof __sloptimizeOpts !== 'undefined' && __sloptimizeOpts.light;
+const INC_MS = (typeof __sloptimizeOpts !== 'undefined' && +__sloptimizeOpts.incidentMs) || 0;
+const INC_BATCH_MS = 500, INC_ROWS = 1000;
+const docId = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
+const isTop = globalThis.parent === undefined || globalThis.parent === globalThis;
+let inc = INC_MS > 0 ? {} : null, incAt = 0, incDropped = 0;
+const incObservers = [];
+let incLoaf = false;
+function incNote(kind, row) {
+  if (inc === null) return;
+  const list = (inc[kind] ??= []);
+  if (list.length < INC_ROWS) list.push(row); else incDropped++;
+}
+function incFlush(end) {
+  if (inc === null) return;
+  // Entries the browser has queued but not delivered yet.
+  for (const [o, take] of incObservers) { try { take(o.takeRecords()); } catch { /* gone */ } }
+  const rec = { type: 'incident-log', doc: docId, ...inc };
+  // An out-of-process iframe may still be 0 × 0 at document creation.
+  rec.viewport = [globalThis.innerWidth, globalThis.innerHeight];
+  try { rec.canvases = document.querySelectorAll('canvas').length; } catch { /* no document */ }
+  if (incDropped) { rec.dropped = incDropped; incDropped = 0; }
+  if (end !== undefined) rec.end = +end.toFixed(1);
+  inc = {};
+  emit(rec);
+}
+/** The window closed: the last batch, and nothing is collected any more. */
+function incClose(at) {
+  incFlush(at);
+  inc = null;
+  for (const [o] of incObservers) { try { o.disconnect(); } catch { /* gone */ } }
+}
+if (inc !== null) {
+  const r1 = (x) => +(+x || 0).toFixed(1), url = (u) => String(u ?? '').slice(0, 300);
+  const observe = (type, take) => {
+    try {
+      if (!PerformanceObserver.supportedEntryTypes?.includes(type)) return false;
+      const o = new PerformanceObserver((l) => take(l.getEntries()));
+      o.observe({ type, buffered: true });
+      incObservers.push([o, take]);
+      return true;
+    } catch { return false; }
+  };
+  incLoaf = observe('long-animation-frame', (es) => {
+    for (const e of es) incNote('loaf', [r1(e.startTime), r1(e.duration), r1(e.blockingDuration), r1(e.renderStart), r1(e.styleAndLayoutStart),
+      (e.scripts ?? []).slice(0, 20).map((s) => [r1(s.startTime), r1(s.duration), url(s.invoker), s.invokerType, url(s.sourceURL), String(s.sourceFunctionName ?? '').slice(0, 80), s.sourceCharPosition ?? -1, r1(s.forcedStyleAndLayoutDuration)])]);
+  });
+  if (!incLoaf) observe('longtask', (es) => { for (const e of es) incNote('longs', [r1(e.startTime), r1(e.duration)]); });
+  for (const type of ['mark', 'measure']) observe(type, (es) => { for (const e of es) incNote('marks', [type, String(e.name).slice(0, 80), r1(e.startTime), r1(e.duration)]); });
+  try { incNote('vis', [0, document.visibilityState]); } catch { /* no document */ }
+}
+
 function emit(obj) {
   // Stamped here, not at each call site: per-site stamping is how gpu-create,
   // gpu-queue-lag, wrap-error and armed all went out with no phase, and a
@@ -127,6 +186,51 @@ function rollingMedian() {
   return medianCache;
 }
 
+// Wall time on the calling thread. No argument serialization, extra queries
+// or fences. Keep only source locations from Chromium's stack, after timing.
+let glTiming = false, slowCalls = 0;
+function noteSlowGL(start, ms, fn) {
+  if (slowCalls++ >= 64) { incDropped++; return; }
+  const stack = [];
+  try {
+    for (const line of new Error().stack.split('\n').slice(3, 8)) {
+      const m = line.match(/^\s*at (?:[^()]* \()?((?:https?|file):\/\/[^\s()]+):(\d+):(\d+)\)?$/);
+      if (m) stack.push(m[1].replace(/[?#].*/, '').replace(/^(\w+:\/\/)[^/]*@/, '$1').slice(0, 240) + ':' + m[2] + ':' + m[3]);
+    }
+  } catch { /* custom stack formatter */ }
+  incNote('gpu', [start, ms, fn, stack]);
+}
+function timeGL(proto, fn) {
+  try { installGLTimer(proto, fn); } catch { /* locked prototype */ }
+}
+function installGLTimer(proto, fn) {
+  const original = proto?.[fn];
+  if (typeof original !== 'function') return;
+  proto[fn] = function sloptimizeGLCall() {
+    if (!inc || glTiming || (fn === 'getContext' && arguments[0] !== 'webgl' &&
+        arguments[0] !== 'webgl2' && arguments[0] !== 'experimental-webgl')) return original.apply(this, arguments);
+    const start = performance.now();
+    if (start >= INC_MS) return original.apply(this, arguments);
+    glTiming = true;
+    try { return original.apply(this, arguments); }
+    finally {
+      glTiming = false;
+      const ms = performance.now() - start;
+      if (ms >= 8) noteSlowGL(start, ms, fn === 'getContext' ? fn + '.' + arguments[0] : fn);
+    }
+  };
+}
+if (inc && !light) {
+  for (const canvas of [globalThis.HTMLCanvasElement, globalThis.OffscreenCanvas]) timeGL(canvas?.prototype, 'getContext');
+  for (const ctx of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
+    for (const fn of ['getParameter', 'getExtension', 'getSupportedExtensions', 'getShaderParameter', 'getProgramParameter',
+      'getQueryParameter', 'getSyncParameter', 'checkFramebufferStatus', 'getError', 'getBufferSubData', 'readPixels',
+      'clientWaitSync', 'waitSync', 'finish', 'flush', 'compileShader', 'bufferData', 'bufferSubData',
+      'texImage2D', 'texImage3D', 'texSubImage2D', 'texSubImage3D', 'compressedTexImage2D', 'compressedTexImage3D',
+      'compressedTexSubImage2D', 'compressedTexSubImage3D', 'texStorage2D', 'texStorage3D', 'generateMipmap']) timeGL(ctx?.prototype, fn);
+  }
+}
+
 // ── Graphics-API wraps: the engine-free counters ────────────────────────────
 try {
   if (typeof GPURenderPassEncoder !== 'undefined') {
@@ -135,7 +239,7 @@ try {
     rp.draw = function (v, ...a) { gpu.draws++; gpu.triangles += Math.floor((v ?? 0) / 3) * ((a[0] ?? 1)); return d.call(this, v, ...a); };
     rp.drawIndexed = function (n, ...a) { gpu.draws++; gpu.triangles += Math.floor((n ?? 0) / 3) * ((a[0] ?? 1)); return di.call(this, n, ...a); };
   }
-  if (typeof GPUDevice !== 'undefined') {
+  if (!light && typeof GPUDevice !== 'undefined') {
     const dp = GPUDevice.prototype;
     for (const fn of ['createRenderPipeline', 'createRenderPipelineAsync', 'createComputePipeline', 'createShaderModule']) {
       const orig = dp[fn];
@@ -146,6 +250,7 @@ try {
         try { return orig.apply(this, a); }
         finally {
           const ms = performance.now() - t0;
+          incNote('gpu', [+t0.toFixed(1), +ms.toFixed(2), fn]);
           // The creation LEDGER: rare, so a stack per creation is affordable,
           // and it is the engine-free answer to "who compiled this?" —
           // sourcemapped, it names the construction site.
@@ -158,7 +263,7 @@ try {
       };
     }
   }
-  if (typeof GPU !== 'undefined' && typeof GPU.prototype.requestAdapter === 'function') {
+  if (!light && typeof GPU !== 'undefined' && typeof GPU.prototype.requestAdapter === 'function') {
     const ra = GPU.prototype.requestAdapter;
     GPU.prototype.requestAdapter = function (...a) {
       const r = ra.apply(this, a);
@@ -166,7 +271,7 @@ try {
       return r;
     };
   }
-  if (typeof GPUQueue !== 'undefined') {
+  if (!light && typeof GPUQueue !== 'undefined') {
     const wb = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (...a) {
       const data = a[2];
@@ -184,6 +289,7 @@ try {
         const t0 = performance.now();
         try { this.onSubmittedWorkDone().then(() => {
           const ms = performance.now() - t0;
+          if (ms > 50) incNote('gpu', [+t0.toFixed(1), +ms.toFixed(1), 'queue']);
           if (ms > 50) emit({ type: 'gpu-queue-lag', at: new Date().toISOString(), ms: +ms.toFixed(1) });
         }); } catch { /* fine */ }
       }
@@ -191,7 +297,7 @@ try {
     };
   }
   // Live WebGPU objects: destroy() counts out, as collection does.
-  if (typeof GPUDevice !== 'undefined') {
+  if (!light && typeof GPUDevice !== 'undefined') {
     for (const [fn, kind, Cls] of [['createBuffer', 'buffers', globalThis.GPUBuffer], ['createTexture', 'textures', globalThis.GPUTexture]]) {
       const orig = GPUDevice.prototype[fn];
       if (typeof orig !== 'function') continue;
@@ -231,7 +337,7 @@ try {
     wrap(p, 'drawElementsInstanced', (m, n, type, off, inst) => drew(m, n, inst));
     wrap(p, 'drawRangeElements', (m, start, end, n) => drew(m, n));
     // Live object counts: create* hands the object out, delete* takes it back.
-    for (const [noun, kind] of [['Buffer', 'buffers'], ['Texture', 'textures'], ['Program', 'programs'], ['Shader', 'shaders'],
+    if (!light) for (const [noun, kind] of [['Buffer', 'buffers'], ['Texture', 'textures'], ['Program', 'programs'], ['Shader', 'shaders'],
       ['Framebuffer', 'framebuffers'], ['Renderbuffer', 'renderbuffers'], ['VertexArray', 'vertexArrays']]) {
       const mk = p[`create${noun}`], rm = p[`delete${noun}`];
       if (typeof mk === 'function' && !mk.__sloptimize) { p[`create${noun}`] = function () { const o = mk.apply(this, arguments); born(kind, o); return o; }; p[`create${noun}`].__sloptimize = true; }
@@ -241,15 +347,23 @@ try {
     // creation ledger the WebGPU pipeline wraps keep, so a WebGL compile
     // stall classifies as shader-compile and names its call site.
     const link = p.linkProgram;
-    if (typeof link === 'function' && !link.__sloptimize) {
-      p.linkProgram = function (...a) {
+    if (!light && typeof link === 'function' && !link.__sloptimize) {
+      p.linkProgram = function sloptimizeGLCall(...a) {
         gpu.creates++; sessionCreates++;
         if (!glSeen) glSeen = this;
         const t0 = performance.now();
+        const nested = glTiming;
+        glTiming = true;
         try { return link.apply(this, a); }
         finally {
+          glTiming = nested;
+          const ms = +(performance.now() - t0).toFixed(2);
+          if (!nested && inc) {
+            if (ms >= 8 && t0 < INC_MS && slowCalls < 64) noteSlowGL(t0, ms, 'linkProgram');
+            else incNote('gpu', [+t0.toFixed(1), ms, 'linkProgram']);
+          }
           if (sessionCreates <= 500) {
-            emit({ type: 'gpu-create', at: new Date().toISOString(), fn: 'linkProgram', ms: +(performance.now() - t0).toFixed(2),
+            emit({ type: 'gpu-create', at: new Date().toISOString(), fn: 'linkProgram', ms,
               stack: (new Error().stack || '').split('\n').slice(2, 7).join('\n') });
           }
         }
@@ -395,6 +509,7 @@ try {
       const ended = openSpan;
       openSpan = newSpan(p);
       phaseLog.push([openSpan.t0, p]);
+      incNote('phases', [+openSpan.t0.toFixed(1), p ?? null]);
       if (phaseLog.length > 16) phaseLog.shift();
       // The unnamed boot span is only worth a record when the host hung something on it.
       if (ended.phase !== undefined || ended.scale || ended.sections) emit(spanRecord(ended, false, openSpan));
@@ -462,7 +577,9 @@ globalThis.__sloptimizeKnob = function (name, set) {
 
 // Attach calls this as it stops: the last ticks and the open span are not lost.
 globalThis.__sloptimizeFlush = function () {
+  if (light) return incFlush(performance.now());
   flushTicks(); snapshotSpan();
+  incFlush(performance.now());
   // The last window's sim tick marks (they otherwise ride the next profile record).
   const t = takeSimTicks();
   if (t) emit({ type: 'sim-ticks', at: new Date().toISOString(), ticks: t, tier: 0 });
@@ -473,6 +590,7 @@ globalThis.__sloptimizeFlush = function () {
 function readGpuName() {
   try {
     if (glSeen) {
+      glTiming = true;
       const ext = glSeen.getExtension('WEBGL_debug_renderer_info');
       const r = ext ? glSeen.getParameter(ext.UNMASKED_RENDERER_WEBGL) : glSeen.getParameter(glSeen.RENDERER);
       if (typeof r === 'string' && r) return r.slice(0, 160);
@@ -483,6 +601,7 @@ function readGpuName() {
       if (s) return `WebGPU ${s}`.slice(0, 160);
     }
   } catch { /* a context lost or a browser that refuses */ }
+  finally { glTiming = false; }
   return undefined;
 }
 
@@ -631,6 +750,14 @@ function updatePacing() {
 // ── The frame loop: detection lives HERE (SPEC v2 §2) ───────────────────────
 function tick(ts) {
   requestAnimationFrame(tick);
+  if (inc !== null) {
+    if (ts > INC_MS) incClose(INC_MS);
+    else {
+      incNote('frames', [+ts.toFixed(2), gpu.draws]);
+      if (ts - incAt >= INC_BATCH_MS) { incAt = ts; incFlush(); }
+    }
+  }
+  if (light) { gpu.draws = gpu.triangles = 0; return; }
   if (lastRaf < 0) { lastRaf = ts; return; }
   const frameMs = ts - lastRaf, frameFrom = lastRaf;
   lastRaf = ts;
@@ -653,6 +780,8 @@ function tick(ts) {
   const paced = pacing !== null && frameMs <= pacing.bandMs[1] && frameMs <= ABS_HITCH_MS;
   if (paced && frameMs > Math.max(2 * median, MIN_HITCH_MS)) pacedWin++;
   else if (frameMs > ABS_HITCH_MS || (count > 60 && frameMs > Math.max(2 * median, MIN_HITCH_MS))) {
+    // Deliver pending direct evidence before the hitch's live summary.
+    if (inc?.gpu?.some((row) => row[3])) incFlush();
     emit({
       type: 'hitch', at: new Date().toISOString(), frame: frameNo, phase: phaseOver(frameFrom, ts),
       frameMs: +frameMs.toFixed(1), medianMs: +median.toFixed(2),
@@ -722,7 +851,7 @@ function tick(ts) {
 // between two runs of the same build. On a timer, not the rAF: a hidden page
 // still beats (with no frame numbers, because it drew none).
 try {
-  setInterval(() => {
+  if (!light) setInterval(() => {
     // `programs` here is creations since the page loaded (links + pipelines);
     // tier 1's is the engine's live count. Both only grow when a compile ran.
     const rec = { type: 'heartbeat', at: new Date().toISOString(), tier: 0, programs: sessionCreates };
@@ -752,6 +881,8 @@ requestAnimationFrame(tick);
 // rAF entirely; without this the first frame back would report the whole
 // hidden span as one hitch. Re-seed the clock on either edge.
 try {
-  document.addEventListener('visibilitychange', () => { lastRaf = -1; flushTicks(); });
+  document.addEventListener('visibilitychange', () => { lastRaf = -1; flushTicks(); incNote('vis', [+performance.now().toFixed(1), document.visibilityState]); });
 } catch { /* no document */ }
-emit({ type: 'armed', at: new Date().toISOString(), url: location.href });
+emit({ type: 'armed', at: new Date().toISOString(), url: location.href, ...(isTop ? {} : { top: false }),
+  ...(INC_MS > 0 ? { doc: docId, timeOrigin: performance.timeOrigin, loaf: incLoaf,
+    webdriver: globalThis.navigator?.webdriver } : {}) });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ============================================================
-// sloptimize CLI — report | check | census | history | compare | equivalence | sweep | timeline | touched | fix | doctor  (SPEC §8.1)
+// sloptimize CLI — report | incidents | check | census | history | compare | equivalence | sweep | timeline | touched | fix | doctor  (SPEC §8.1)
 // ============================================================
 // Files-first: every verb reads `.sloptimize/` in the cwd (or --dir) and
 // says what it cannot know instead of guessing. Exit codes are API:
@@ -9,6 +9,7 @@
 //   compare --fail-on-regression: 0 no significant regression · 1 regressed · 3 incomparable (incl. the machine changed) · 4 unmeasured · 5 too few runs to judge
 //   equivalence: 0 identical / within tolerance · 1 diverged / drifted · 3 refused: different seed, tick rate or save · 4 no tick log · 5 too few common ticks to judge
 //   sweep: 0 measured · 2 bad usage · 4 a level measured nothing
+//   incidents: 0 measured (with or without an incident) · 2 bad usage · 4 nothing recorded
 //   timeline: 0 measured · 2 bad usage (or a dirty working tree) · 4 fewer than two commits measured
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -179,6 +180,12 @@ if (cmd === 'report') {
         console.log(`  ⚠ the instance-slot watch cost ${pct(slotsMs / runMs)} of this run — it is in these frame times; attach --no-slots measures without it (and without ghost-slot detection)`);
       }
     }
+    // Sustained low fps after navigation (SPEC §3.22): no hitch need hold it.
+    const inc = readJson(join('incidents', `${String(profile.session).replace(/[^\w.-]/g, '_')}.json`))?.boots?.at(-1);
+    if (inc?.incidents.length) {
+      const { incidentSummary, verdictText } = await import('../src/incidents.js');
+      console.log(`  slow under ${inc.barFps} fps after navigation${inc.doc.frame === 'page' ? '' : ` (${inc.doc.frame} ${inc.doc.url})`}: ${inc.incidents.slice(0, 3).map(incidentSummary).join(' | ')} — ${verdictText(inc.incidents[0].evidence)}; evidence: sloptimize incidents`);
+    }
     // Phases as spans (SPEC §3.15): how long each took, per unit of what it
     // worked on, and the host's sections as ms × calls.
     const S = await import('../src/spans.js');
@@ -321,7 +328,7 @@ if (cmd === 'report') {
   // one of them — the first boot runs before the recorder, so one `armed`
   // per session is the normal case.
   const armedBy = new Map();
-  for (const r of ledger) if (r.type === 'armed' && r.session) armedBy.set(r.session, (armedBy.get(r.session) ?? 0) + 1);
+  for (const r of ledger) if (r.type === 'armed' && r.session && r.top !== false) armedBy.set(r.session, (armedBy.get(r.session) ?? 0) + 1);
   const reboots = [...new Set(hitches.map((r) => r.session).filter(Boolean))].filter((s) => armedBy.get(s) > 1);
   for (const s of reboots) console.log(`  note: session ${s} armed ${armedBy.get(s)}× — the page loaded ${armedBy.get(s)} times under the recorder, so load-phase hitch counts and worst frames span every one of those boots`);
   for (const m of marks.slice(-3)) {
@@ -1321,6 +1328,54 @@ if (cmd === 'watch') {
   await runWatch(dirs, { intervalMs: get('--interval') ? get('--interval') * 1000 : undefined, minHitchMs: get('--min-hitch-ms') });
 }
 
+if (cmd === 'incidents') {
+  // The incident timeline (SPEC §3.22): when the page was slow after
+  // navigation, when it recovered, and what the main thread was doing.
+  // With a target it records and prints; without one it reads the last.
+  const { incidentLines } = await import('../src/incidents.js');
+  const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+  const bad = (m) => { console.error(`sloptimize incidents: ${m}`); process.exit(2); };
+  const num = (flag, dflt) => { const v = get(flag); if (v === undefined) return dflt; const n = Number(v); return n > 0 ? n : bad(`${flag} takes a number above 0 (got "${v}")`); };
+  const seconds = num('--duration', 15), belowFps = num('--below-fps'), waitS = num('--wait');
+  const maps = [];
+  for (const m of get('--map')?.split(',') ?? []) {
+    const { loadSourceMap } = await import('../src/node/sourcemap.js');
+    const { basename } = await import('node:path');
+    try { maps.push({ file: basename(m).replace(/\.map$/, ''), sm: loadSourceMap(m) }); } catch (e) { bad(`--map ${m}: ${e.message}`); }
+  }
+  let path;
+  if (get('--launch') || get('--exec') || get('--port')) {
+    const { attach } = await import('../src/attach.mjs');
+    const say = (...a) => console.error('[attach]', ...a);   // stdout is the timeline alone
+    let session, stopping = false, wake;
+    const early = new Promise((r) => { wake = r; });
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { if (stopping || !session) process.exit(130); wake(sig); });
+    try {
+      session = await attach({ launch: get('--launch'), exec: get('--exec'), port: num('--port'), dir: DIR, cold: true, headless: args.includes('--headless'), build: get('--build'),
+        waitMs: waitS ? waitS * 1000 : undefined, slots: !args.includes('--no-slots'), workers: !args.includes('--no-workers'), log: say,
+        incidents: { light: args.includes('--light'), windowMs: Math.min(600, seconds) * 1000 + 1000, frame: get('--frame'), belowFps } });
+    } catch (e) { console.error(`sloptimize incidents: ${e?.message ?? e}`); process.exit(4); }
+    say(`recording ${seconds} s from navigation — session ${session.session} (Ctrl+C ends it early)`);
+    await Promise.race([new Promise((r) => setTimeout(r, seconds * 1000)), session.closed, early]);
+    stopping = true;
+    await Promise.race([session.close(), new Promise((r) => setTimeout(r, 10_000))]);
+    path = session.incidentPath;
+  } else {
+    if (get('--frame') || belowFps) bad('--frame and --below-fps are read while recording: add --launch <url>');
+    let files = [];
+    try { files = readdirSync(join(DIR, 'incidents')).filter((f) => f.endsWith('.json')); } catch { /* none */ }
+    const at = (f) => { try { return Date.parse(JSON.parse(readFileSync(join(DIR, 'incidents', f), 'utf8')).at) || 0; } catch { return 0; } };
+    const f = get('--session') ? files.find((x) => x === `${get('--session')}.json`) : files.map((x) => [at(x), x]).sort((a, b) => a[0] - b[0]).at(-1)?.[1];
+    if (!f) { out({ error: 'no incident timeline' }, `no incident timeline${get('--session') ? ` for session ${get('--session')}` : ''} under ${DIR} — record one: sloptimize incidents --launch <url> --headless`); process.exit(4); }
+    path = join(DIR, 'incidents', f);
+  }
+  let saved;
+  try { saved = JSON.parse(readFileSync(path, 'utf8')); } catch (e) { console.error(`sloptimize incidents: ${path}: ${e.message}`); process.exit(4); }
+  out(saved, `incident timeline @ ${saved.at}  session ${saved.session}${saved.build ? `  build=${saved.build}` : ''}  regime=${saved.regime}\n${incidentLines(saved, { maps }).join('\n')}`);
+  const measured = saved.boots.some((b) => b.perSecond.some((n) => n > 0) || b.incidents.length);
+  process.exit(measured ? 0 : 4);
+}
+
 if (cmd === 'attach') {
   // Tier 0 (SPEC-attach): zero-integration attach. --launch <url> spawns a
   // browser; bare attach uses an existing --remote-debugging-port session.
@@ -1356,6 +1411,7 @@ if (cmd === 'attach') {
     minShare: get('--min-share') !== undefined ? share(get('--min-share')) : undefined,
     slots: !args.includes('--no-slots'),
     workers: !args.includes('--no-workers'),
+    incidents: args.includes('--no-incidents') ? false : undefined,
     coverage: args.includes('--coverage'),
     drive: drivePath,
     heap: { gc: args.includes('--heap-gc'), snapshots: args.includes('--heap-snapshots') },
@@ -1416,5 +1472,5 @@ if (cmd === 'attach') {
   process.exit(0);
 }
 
-console.log('usage: sloptimize <report|issues|check|census|history|compare|equivalence|sweep|timeline|touched|fix|doctor|hook-status|watch|attach|ask|serve> [--json] [--dir <path>]... [--phase a,b] [--counters-only] [--interval <s>] [--min-hitch-ms N] [--launch <url> | --exec "<cmd with {port} {tmp}>"] [--port N] [--wait <s>] [--headless] [--build <id>] [--min-share 0.1] [--no-slots] [--no-workers] [--runs N --duration <s>] [--coverage] [--drive <script.mjs>] [--heap-gc] [--heap-snapshots]\n       sloptimize check [--session <id> | --build <id>] [--min-runs N] [--allow-unmeasured] [--counters-only]   (exit 0 pass · 1 breach · 2 bad budgets · 3 incomparable · 4 unmeasured · 5 cannot judge)\n       sloptimize fix --title "…" [--issue "…"] [--solution "…"] [--commit sha] [--files a,b] [--footprints id,id] [--before <build|ISO..ISO>] [--after <build|ISO..ISO>] [--push]\n       sloptimize compare <A> <B> [--phase a,b] [--allow-mismatch] [--fail-on-regression [--min-runs 3]] [--json]      (A/B: a build, a session, <ISO>..<ISO>, or a comma list; exit 3 when measured under different conditions)\n       sloptimize equivalence <A> <B> [--ticks N] [--tolerant [--tolerance 0.02] [--window 60]] [--json]   (A/B: a build, a session or a ticks/*.jsonl; exit 0 identical · 1 diverged · 3 different sim · 4 no ticks · 5 too few ticks)\n       sloptimize sweep --knob <name> --values a,b,c --launch <url>|--exec "<cmd with {port} {tmp} {value}>"|--port N [--runs 2] [--settle 5] [--duration 20] [--build <id>] [--frame-budget 16.7] | sweep --show [id]\n       sloptimize timeline --commits a,b,c | --range A..B [--every N] [--build-cmd "<cmd {commit}>"] --launch <url>|--exec "<cmd {port} {tmp} {commit}>" [--runs 1] [--settle 5] [--duration 20] [--metric <name>] [--repo <dir>] | timeline --show [id]   (a cliff, a staircase, drift or flat, with the per-step profile diff)\n       sloptimize coverage [--session <id> | --build <id>] [--changed a.js,b.ts | --since <rev>] [--map <bundle.map>] [--repo <dir>] [--top N] [--all]   (record with attach --coverage)\n       sloptimize touched [--changed a.js,b.ts | --since <rev>] [--build <id> | --session <id>] [--map <bundle.map>[,…]] [--phase a,b]\n       sloptimize ask <profile|capture <s>|cpuprofile <s> [--map <file.map>]|eval <js>> [--timeout <s>]\n       sloptimize serve [--port 4390] [--static <dir>] [--repo <dir>] [--dir <ledger>]\n       sloptimize issues [--json] [--from ISO] [--to ISO] [--phase a,b] [--fp <id>] [--all] [--cloud [--preset 24h|7d|30d] [--source s] [--kind k] [--key k] [--endpoint url]]');
+console.log('usage: sloptimize <report|issues|check|census|history|compare|equivalence|sweep|timeline|touched|fix|doctor|hook-status|watch|attach|incidents|ask|serve> [--json] [--dir <path>]... [--phase a,b] [--counters-only] [--interval <s>] [--min-hitch-ms N] [--launch <url> | --exec "<cmd with {port} {tmp}>"] [--port N] [--wait <s>] [--headless] [--build <id>] [--min-share 0.1] [--no-slots] [--no-workers] [--no-incidents] [--runs N --duration <s>] [--coverage] [--drive <script.mjs>] [--heap-gc] [--heap-snapshots]\n       sloptimize check [--session <id> | --build <id>] [--min-runs N] [--allow-unmeasured] [--counters-only]   (exit 0 pass · 1 breach · 2 bad budgets · 3 incomparable · 4 unmeasured · 5 cannot judge)\n       sloptimize fix --title "…" [--issue "…"] [--solution "…"] [--commit sha] [--files a,b] [--footprints id,id] [--before <build|ISO..ISO>] [--after <build|ISO..ISO>] [--push]\n       sloptimize compare <A> <B> [--phase a,b] [--allow-mismatch] [--fail-on-regression [--min-runs 3]] [--json]      (A/B: a build, a session, <ISO>..<ISO>, or a comma list; exit 3 when measured under different conditions)\n       sloptimize equivalence <A> <B> [--ticks N] [--tolerant [--tolerance 0.02] [--window 60]] [--json]   (A/B: a build, a session or a ticks/*.jsonl; exit 0 identical · 1 diverged · 3 different sim · 4 no ticks · 5 too few ticks)\n       sloptimize sweep --knob <name> --values a,b,c --launch <url>|--exec "<cmd with {port} {tmp} {value}>"|--port N [--runs 2] [--settle 5] [--duration 20] [--build <id>] [--frame-budget 16.7] | sweep --show [id]\n       sloptimize timeline --commits a,b,c | --range A..B [--every N] [--build-cmd "<cmd {commit}>"] --launch <url>|--exec "<cmd {port} {tmp} {commit}>" [--runs 1] [--settle 5] [--duration 20] [--metric <name>] [--repo <dir>] | timeline --show [id]   (a cliff, a staircase, drift or flat, with the per-step profile diff)\n       sloptimize coverage [--session <id> | --build <id>] [--changed a.js,b.ts | --since <rev>] [--map <bundle.map>] [--repo <dir>] [--top N] [--all]   (record with attach --coverage)\n       sloptimize touched [--changed a.js,b.ts | --since <rev>] [--build <id> | --session <id>] [--map <bundle.map>[,…]] [--phase a,b]\n       sloptimize incidents --launch <url>|--exec "<cmd {port} {tmp}>"|--port N [--headless] [--duration 15] [--frame <part of its URL>] [--below-fps N] [--light] [--map <bundle.map>[,…]] [--json] | incidents [--session <id>]   (sustained low fps from navigation: start, worst gap, recovery, and what overlapped it)\n       sloptimize ask <profile|capture <s>|cpuprofile <s> [--map <file.map>]|eval <js>> [--timeout <s>]\n       sloptimize serve [--port 4390] [--static <dir>] [--repo <dir>] [--dir <ledger>]\n       sloptimize issues [--json] [--from ISO] [--to ISO] [--phase a,b] [--fp <id>] [--all] [--cloud [--preset 24h|7d|30d] [--source s] [--kind k] [--key k] [--endpoint url]]');
 process.exit(2);

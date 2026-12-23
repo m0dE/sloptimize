@@ -207,7 +207,7 @@ export async function attachInApp(opts = {}) {
   let detached = false;
   const onMessage = (_event, method, params, sessionId) => {
     if (method === 'Runtime.bindingCalled' && params?.name === '__sloptimizeEmit') {
-      try { void pipeline.onRecord(JSON.parse(params.payload)); } catch { /* one bad record */ }
+      try { void pipeline.onRecord(JSON.parse(params.payload), { sid: sessionId, ctx: params.executionContextId }); } catch { /* one bad record */ }
     } else pipeline.onEvent(method, params, sessionId);
   };
   const onDetach = () => { detached = true; };

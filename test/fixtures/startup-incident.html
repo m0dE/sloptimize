@@ -1,0 +1,57 @@
+<!doctype html><title>startup incident</title><body>
+<canvas id="c" width="320" height="180"></canvas>
+<script>
+// A game-like startup with ZERO sloptimize integration: healthy frames, then
+// a sustained low-fps handoff that the hitch detector cannot see (its frames
+// sit under the 200 ms absolute arm, and there is no fast median yet), one
+// worse frame inside it, then recovery. Its clock starts once the browser has
+// settled (a cold getContext alone can block a second), and the page marks its
+// own truth. Known answers for the timeline:
+//   slow between the marks handoff-start and handoff-end, by terrainHandoff();
+//   earlyDistractor() and lateDistractor() block once, outside the interval;
+//   hudUpdate() runs in every frame, inside it and out, and costs little.
+//   ?mode=recover (default) | stuck (never recovers) | frozen (one endless
+//   frame) | healthy | static (no
+//   drawing at all) | idle (slow, with an idle main thread: nothing to blame)
+const mode = new URLSearchParams(location.search).get('mode') || 'recover';
+const SLOW_FROM = 900, SLOW_TO = mode === 'stuck' ? Infinity : 3900;
+let start = 0, calm = 0, last = 0;
+let sink = 0;
+// Little native code in the loop: V8 then samples the caller by name.
+function spin(ms) { const end = performance.now() + ms; do { for (let i = 0; i < 20000; i++) sink += Math.sqrt(i + sink % 7); } while (performance.now() < end); }
+function terrainHandoff(ms) { const end = performance.now() + ms; do { for (let i = 0; i < 20000; i++) sink += Math.sqrt(i + sink % 5); } while (performance.now() < end); }
+function hudUpdate() { spin(1); }
+function earlyDistractor() { spin(90); }
+function lateDistractor() { spin(90); }
+const gl = mode === 'static' ? null : document.getElementById('c').getContext('webgl2');
+let prog = null;
+if (gl) {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'void main(){gl_Position=vec4(0,0,0,1);gl_PointSize=4.0;}'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, 'precision mediump float;void main(){gl_FragColor=vec4(1);}'));
+  gl.linkProgram(prog); gl.useProgram(prog);
+}
+function draw() { if (gl) gl.drawArrays(gl.TRIANGLES, 0, 3); }
+let early = false, late = false, big = false, began = false, done = false;
+const ticks = window.__ticks = [];
+function gameLoop(ts) {
+  ticks.push(ts);
+  if (!start) { calm = ts - last < 40 ? calm + 1 : 0; last = ts; if (calm >= 20) start = performance.now(); }
+  const now = start ? performance.now() - start : 0;
+  hudUpdate(); draw();
+  if (mode === 'healthy' || mode === 'static') { requestAnimationFrame(gameLoop); return; }
+  if (!early && now > 450) { early = true; earlyDistractor(); }
+  if (now >= SLOW_FROM && now < SLOW_TO) {
+    if (!began) { began = true; performance.mark('handoff-start'); }
+    if (mode === 'frozen') terrainHandoff(60_000);
+    if (mode === 'idle') { setTimeout(() => requestAnimationFrame(gameLoop), 130); return; }
+    if (!big && now > 2000) { big = true; terrainHandoff(450); } else terrainHandoff(130);
+  } else if (now >= SLOW_TO) {
+    if (!done) { done = true; performance.mark('handoff-end'); }
+    if (!late && now > SLOW_TO + 1600) { late = true; lateDistractor(); }
+  }
+  requestAnimationFrame(gameLoop);
+}
+requestAnimationFrame(gameLoop);
+</script></body>

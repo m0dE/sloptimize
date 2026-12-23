@@ -9,6 +9,7 @@
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createIncidentPipeline } from './incident-pipeline.mjs';
+import { RECORDER_URL, INCIDENT_WINDOW_MS } from './incidents.js';
 import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -16,7 +17,8 @@ import { createHash } from 'node:crypto';
 
 const SRC = dirname(fileURLToPath(import.meta.url));
 
-/** @param {{minHitchMs?: number, slots?: boolean}} [opts]  page-side knobs, inlined as `__sloptimizeOpts`;
+/** @param {{minHitchMs?: number, slots?: boolean, light?: boolean, incidentMs?: number}} [opts]  page-side knobs, inlined as `__sloptimizeOpts`;
+ *  `incidentMs` logs the raw incident timeline that long after navigation (SPEC §3.22; absent: off);
  *  `slots: false` leaves `__THREE_DEVTOOLS__` alone and skips the instance-slot watch */
 export function buildInjectScript(opts = {}) {
   const classify = readFileSync(join(SRC, 'classify.js'), 'utf8').replace(/^export /gm, '');
@@ -24,8 +26,8 @@ export function buildInjectScript(opts = {}) {
   const cadence = readFileSync(join(SRC, 'cadence.js'), 'utf8').replace(/^export /gm, '');
   const device = readFileSync(join(SRC, 'device.js'), 'utf8').replace(/^export /gm, '');
   const body = readFileSync(join(SRC, 'inject-body.js'), 'utf8');
-  const page = { minHitchMs: Number(opts.minHitchMs) > 0 ? Number(opts.minHitchMs) : undefined, slots: opts.slots === false ? false : undefined };
-  return `(() => {\nconst __sloptimizeOpts = ${JSON.stringify(page)};\n${classify}\n${slots}\n${cadence}\n${device}\n${body}\n})();`;
+  const page = { light: opts.light || undefined, minHitchMs: Number(opts.minHitchMs) > 0 ? Number(opts.minHitchMs) : undefined, slots: opts.slots === false ? false : undefined, incidentMs: Number(opts.incidentMs) > 0 ? Number(opts.incidentMs) : undefined };
+  return `(() => {\nconst __sloptimizeOpts = ${JSON.stringify(page)};\n${classify}\n${slots}\n${cadence}\n${device}\n${body}\n})();\n//# sourceURL=${RECORDER_URL}`;
 }
 
 export { clusterKey, topFramesFromProfile } from './incident-pipeline.mjs';
@@ -198,6 +200,10 @@ export async function waitForTarget(port, waitMs = 0, { fetch: fetchImpl = fetch
  * @param {string|Function} [opts.drive] a drive script (SPEC §3.13): run with `runDrive()`
  * @param {{gc?:boolean, snapshots?:boolean}} [opts.heap] soak instruments (SPEC §3.14) — both pause the page
  * @param {boolean} [opts.coverage] a coverage run (SPEC §3.12): precise function coverage, no sampler
+ * @param {false|{windowMs?:number, frame?:string, light?:boolean, belowFps?:number}} [opts.incidents]  the incident timeline from
+ *   navigation (SPEC §3.22), written to incidents/<session>.json at close; default on for the first 120 s, false: off
+ * @param {boolean} [opts.cold] with `launch`: open the browser blank and navigate once the recorder is in, so the
+ *   first load is the one measured (default: load, attach, reload)
  * @param {boolean} [opts.workers]  false: the page's thread only, no worker samplers (default on, SPEC §3.18)
  * @param {string} [opts.build]      the bundle's identity, stamped on every record — several
  *   runs of one build are then one build with n runs in `history`, not n builds
@@ -235,7 +241,7 @@ export async function attach(opts = {}) {
     if (!bin) throw new Error('no browser found — set SLOPTIMIZE_BROWSER');
     child = spawn(bin, [`--remote-debugging-port=${port}`, '--no-first-run',
       ...(opts.headless ? ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--enable-unsafe-swiftshader', '--use-angle=swiftshader'] : []),
-      opts.launch], { stdio: 'ignore' });
+      opts.cold ? 'about:blank' : opts.launch], { stdio: 'ignore' });
     trackChild(child, false);
     log(`launched ${bin} → ${opts.launch}`);
   }
@@ -317,7 +323,9 @@ export async function attach(opts = {}) {
   // the old one, which still answers `document.readyState === 'complete'`.
   let settleArmed;
   const armed = new Promise((r) => { settleArmed = r; });
-  const pipeline = createIncidentPipeline({ dir, log, send, sendTo: sendOn, workers: opts.workers, regime: opts.headless ? 'software' : 'unknown', build: opts.build, attributeMinShare: opts.minShare, coverage: opts.coverage === true, heap: opts.heap,
+  const incidentMs = opts.incidents === false || opts.coverage ? 0 : opts.incidents?.windowMs ?? INCIDENT_WINDOW_MS;
+  const source = buildInjectScript({ minHitchMs: opts.minHitchMs, slots: opts.incidents?.light ? false : opts.slots, light: opts.incidents?.light, incidentMs });
+  const pipeline = createIncidentPipeline({ dir, log, send, incidents: incidentMs > 0 ? { ...opts.incidents, windowMs: incidentMs, source } : undefined, sendTo: sendOn, workers: opts.workers, regime: opts.headless ? 'software' : 'unknown', build: opts.build, attributeMinShare: opts.minShare, coverage: opts.coverage === true, heap: opts.heap,
     conditions: pageKnobs({ headless: !!opts.headless, minHitchMs: opts.minHitchMs, slots: opts.slots, browser, drive: drive?.meta }) });
   const onRecord = pipeline.onRecord;
 
@@ -333,7 +341,7 @@ export async function attach(opts = {}) {
       try {
         const rec = JSON.parse(msg.params.payload);
         if (rec?.type === 'armed') settleArmed();
-        void onRecord(rec);
+        void onRecord(rec, { sid: msg.sessionId, ctx: msg.params.executionContextId });
       } catch { /* one bad record */ }
     } else if (msg.method) pipeline.onEvent(msg.method, msg.params, msg.sessionId);
   };
@@ -341,14 +349,18 @@ export async function attach(opts = {}) {
   await send('Runtime.enable');
   await send('Page.enable');
   await send('Runtime.addBinding', { name: '__sloptimizeEmit' });
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: buildInjectScript({ minHitchMs: opts.minHitchMs, slots: opts.slots }) });
+  await send('Page.addScriptToEvaluateOnNewDocument', { source });
   await pipeline.start();
   // The injection applies to NAVIGATIONS — a page that was already loading
   // when we attached (the --launch race) never runs it. One reload closes
   // that hole deterministically; dev pages reload for a living.
-  if (opts.navigate) await send('Page.navigate', { url: opts.navigate });
+  const url = opts.navigate ?? (opts.cold ? opts.launch : undefined);
+  if (url) {
+    const nav = await send('Page.navigate', { url });
+    if (nav?.errorText) throw new Error(`${url} did not load: ${nav.errorText}`);
+  }
   else await send('Page.reload', { ignoreCache: false });
-  log(`attached on :${port} — recorder injected; profiler rolling`);
+  log(`attached on :${port} — recorder injected; ${opts.incidents?.light ? 'light cadence' : 'profiler rolling'}`);
 
   return {
     // The sampler stops BEFORE the socket: a page left with the profiler
@@ -383,6 +395,7 @@ export async function attach(opts = {}) {
     drive: drive?.meta,
     clusters: pipeline.clusters,
     session: pipeline.session,
+    incidentPath: pipeline.incidentPath,
     build: pipeline.build,
   };
   })();
