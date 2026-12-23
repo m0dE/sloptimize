@@ -23,6 +23,11 @@ The playbook, in order:
    estimates that sum to the interval; MEASURED rows are the same time
    again, never added. `idle`, `cause not established` and `overlapping`
    lines name no culprit: do not turn them into one.
+   Verify cadence with `--light --json` before and after under identical
+   launch conditions. Check viewport, webdriver, draw counts and threshold.
+   Local improvement can coexist with unresolved threshold status. Use full
+   capture for `slowWebGL` caller locations and sampled work overlapping
+   callback entry points. Wall waits alone cannot prove GPU causation.
 3. `sloptimize census` — per-entity meshes/triangles/materials/shadow
    casters, plus the closed hint vocabulary (instancing-candidate,
    material-dedup-candidate, oversized-texture, undisposed-suspect,

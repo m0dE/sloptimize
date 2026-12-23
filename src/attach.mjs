@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 
 const SRC = dirname(fileURLToPath(import.meta.url));
 
-/** @param {{minHitchMs?: number, slots?: boolean, incidentMs?: number}} [opts]  page-side knobs, inlined as `__sloptimizeOpts`;
+/** @param {{minHitchMs?: number, slots?: boolean, light?: boolean, incidentMs?: number}} [opts]  page-side knobs, inlined as `__sloptimizeOpts`;
  *  `incidentMs` logs the raw incident timeline that long after navigation (SPEC §3.22; absent: off);
  *  `slots: false` leaves `__THREE_DEVTOOLS__` alone and skips the instance-slot watch */
 export function buildInjectScript(opts = {}) {
@@ -26,7 +26,7 @@ export function buildInjectScript(opts = {}) {
   const cadence = readFileSync(join(SRC, 'cadence.js'), 'utf8').replace(/^export /gm, '');
   const device = readFileSync(join(SRC, 'device.js'), 'utf8').replace(/^export /gm, '');
   const body = readFileSync(join(SRC, 'inject-body.js'), 'utf8');
-  const page = { minHitchMs: Number(opts.minHitchMs) > 0 ? Number(opts.minHitchMs) : undefined, slots: opts.slots === false ? false : undefined, incidentMs: Number(opts.incidentMs) > 0 ? Number(opts.incidentMs) : undefined };
+  const page = { light: opts.light || undefined, minHitchMs: Number(opts.minHitchMs) > 0 ? Number(opts.minHitchMs) : undefined, slots: opts.slots === false ? false : undefined, incidentMs: Number(opts.incidentMs) > 0 ? Number(opts.incidentMs) : undefined };
   return `(() => {\nconst __sloptimizeOpts = ${JSON.stringify(page)};\n${classify}\n${slots}\n${cadence}\n${device}\n${body}\n})();\n//# sourceURL=${RECORDER_URL}`;
 }
 
@@ -200,7 +200,7 @@ export async function waitForTarget(port, waitMs = 0, { fetch: fetchImpl = fetch
  * @param {string|Function} [opts.drive] a drive script (SPEC §3.13): run with `runDrive()`
  * @param {{gc?:boolean, snapshots?:boolean}} [opts.heap] soak instruments (SPEC §3.14) — both pause the page
  * @param {boolean} [opts.coverage] a coverage run (SPEC §3.12): precise function coverage, no sampler
- * @param {false|{windowMs?:number, frame?:string, belowFps?:number}} [opts.incidents]  the incident timeline from
+ * @param {false|{windowMs?:number, frame?:string, light?:boolean, belowFps?:number}} [opts.incidents]  the incident timeline from
  *   navigation (SPEC §3.22), written to incidents/<session>.json at close; default on for the first 120 s, false: off
  * @param {boolean} [opts.cold] with `launch`: open the browser blank and navigate once the recorder is in, so the
  *   first load is the one measured (default: load, attach, reload)
@@ -324,7 +324,7 @@ export async function attach(opts = {}) {
   let settleArmed;
   const armed = new Promise((r) => { settleArmed = r; });
   const incidentMs = opts.incidents === false || opts.coverage ? 0 : opts.incidents?.windowMs ?? INCIDENT_WINDOW_MS;
-  const source = buildInjectScript({ minHitchMs: opts.minHitchMs, slots: opts.slots, incidentMs });
+  const source = buildInjectScript({ minHitchMs: opts.minHitchMs, slots: opts.incidents?.light ? false : opts.slots, light: opts.incidents?.light, incidentMs });
   const pipeline = createIncidentPipeline({ dir, log, send, incidents: incidentMs > 0 ? { ...opts.incidents, windowMs: incidentMs, source } : undefined, sendTo: sendOn, workers: opts.workers, regime: opts.headless ? 'software' : 'unknown', build: opts.build, attributeMinShare: opts.minShare, coverage: opts.coverage === true, heap: opts.heap,
     conditions: pageKnobs({ headless: !!opts.headless, minHitchMs: opts.minHitchMs, slots: opts.slots, browser, drive: drive?.meta }) });
   const onRecord = pipeline.onRecord;
@@ -360,7 +360,7 @@ export async function attach(opts = {}) {
     if (nav?.errorText) throw new Error(`${url} did not load: ${nav.errorText}`);
   }
   else await send('Page.reload', { ignoreCache: false });
-  log(`attached on :${port} — recorder injected; profiler rolling`);
+  log(`attached on :${port} — recorder injected; ${opts.incidents?.light ? 'light cadence' : 'profiler rolling'}`);
 
   return {
     // The sampler stops BEFORE the socket: a page left with the profiler

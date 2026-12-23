@@ -14,7 +14,7 @@
 //     own sampler. Everything goes through performance.timeOrigin and that
 //     process's mapping, and with no mapping there is no sampled evidence.
 import { hotLines } from './runs.js';
-import { slowIntervals, slowBar, fpsIn } from './slow-intervals.js';
+import { slowIntervals, slowBar, localImprovement, fpsIn } from './slow-intervals.js';
 
 /** The injected recorder's script name (attach.mjs sourceURL): its own time is counted apart. */
 export const RECORDER_URL = 'sloptimize-recorder.js';
@@ -60,7 +60,7 @@ export function sampleWindow(profiles, lo, hi, intervalMs = 10, limit = 6) {
     for (const [id, d] of ms) {
       const n = byId.get(id), f = n?.callFrame;
       if (!f) continue;
-      const other = LEAF[f.functionName] ?? (f.functionName === '(root)' ? 'nativeMs' : f.url === RECORDER_URL ? 'recorderMs' : null);
+      const other = LEAF[f.functionName] ?? (f.functionName === '(root)' || (!f.functionName && !f.url) ? 'nativeMs' : f.url === RECORDER_URL ? 'recorderMs' : null);
       if (other) { out[other] += d; continue; }
       out.jsMs += d;
       const line = (f.lineNumber ?? 0) + 1, col = f.columnNumber ?? 0, key = `${f.functionName}\t${f.url}\t${line}\t${col}`;
@@ -95,15 +95,14 @@ function callers(node, parent) {
 const overlap = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo));
 
 /** Everything that overlaps [from, to] of one document's clock. */
-function evidenceFor(boot, doc, from, to, opts) {
-  const abs = boot.clocks.get(doc.sid);
+function evidenceFor(boot, doc, from, to, opts, sampleMain) {
+  const abs = opts.light ? undefined : boot.clocks.get(doc.sid);
   const span = to - from, off = abs === undefined ? null : abs + doc.timeOrigin;
-  const pick = (kind) => boot.chunks.filter((c) => c.kind === kind && (kind === 'worker' || c.sid === doc.sid));
-  const sampled = off === null ? null : sampleWindow(pick('main').map((c) => c.profile), from + off, to + off, opts.intervalMs);
+  const sampled = sampleMain(from, to);
   const workers = [];
   if (off !== null) {
     const names = new Map();
-    for (const c of pick('worker')) (names.get(c.name) ?? names.set(c.name, []).get(c.name)).push(c.profile);
+    for (const c of boot.chunks) if (c.kind === 'worker') (names.get(c.name) ?? names.set(c.name, []).get(c.name)).push(c.profile);
     for (const [name, ps] of names) {
       const w = sampleWindow(ps, from + off, to + off, opts.intervalMs, 1);
       const busyMs = r1(w.jsMs + w.nativeMs + w.gcMs);
@@ -129,25 +128,33 @@ function evidenceFor(boot, doc, from, to, opts) {
       const key = `${url}\t${fn}\t${char}\t${fn || url ? '' : invoker}`;
       const at = positionOf(boot, doc, url, fn, char, opts.positions);
       const r = scripts.get(key) ?? scripts.set(key, { fn: fn || (/-script$/.test(type) ? '(script top level)' : '(anonymous)'), url: cleanUrl(url), char, ...at, invoker: /^(data|blob):|:\/\//.test(invoker) ? cleanUrl(invoker) : String(invoker).slice(0, 120), type, ms: 0, count: 0, longestMs: 0 }).get(key);
+      if (!r.window || ms > r.window.to - r.window.from) r.window = { from: Math.max(st, from), to: Math.min(st + sd, to) };
       r.ms += ms; r.count++; r.longestMs = Math.max(r.longestMs, sd);
     }
   }
+  // Only re-slice the largest overlapping invocation per displayed entry.
+  const entries = [...scripts.values()].sort((a, b) => b.ms - a.ms).slice(0, 5).map((r) => {
+    const { from: a, to: b } = r.window;
+    const overlappingSamples = sampleMain(a, b, 3);
+    return { ...r, role: 'entry-point', overlappingSamples, ms: r1(r.ms), longestMs: r1(r.longestMs) };
+  });
   const calls = new Map();
-  for (const [t, d, fn] of doc.gpu) {
-    if (!(t <= to && t + d >= from)) continue;
+  for (const [t, d, fn, stack] of doc.gpu) {
+    if (t >= to || t + d <= from) continue;
     const g = calls.get(fn) ?? calls.set(fn, { fn, count: 0, ms: 0, longestMs: 0 }).get(fn);
+    if (stack && d > g.longestMs) Object.assign(g, { at: r1(t), stack, timing: 'synchronous-wall' });
     g.count++; g.ms += overlap(t, t + d, from, to); g.longestMs = Math.max(g.longestMs, d);
   }
   const queue = calls.get('queue'); calls.delete('queue');
   const measured = {
     source: doc.loafSupported ? 'long-animation-frame' : 'longtask', longFrameMs: r1(longFrameMs), otherMs: r1(Math.max(0, longFrameMs - scriptMs)), forcedLayoutMs: r1(forcedLayoutMs),
-    scripts: [...scripts.values()].sort((a, b) => b.ms - a.ms).slice(0, 5).map((r) => ({ ...r, ms: r1(r.ms), longestMs: r1(r.longestMs) })), scriptMs: r1(scriptMs),
+    scripts: entries, scriptMs: r1(scriptMs),
     longTaskMs: r1(doc.longs.reduce((n, [t, d]) => n + overlap(t, t + d, from, to), 0)),
     marks: doc.marks.filter(([, , t, d]) => t <= to + MARK_EDGE_MS && t + d >= from - MARK_EDGE_MS).slice(0, 12).map(([type, name, t, d]) => ({ type, name, at: r1(t), ...(d ? { ms: r1(d) } : {}) })),
     gpuCalls: [...calls.values()].map((g) => ({ ...g, ms: r1(g.ms), longestMs: r1(g.longestMs) })),
     ...(queue ? { gpuQueue: { count: queue.count, longestMs: r1(queue.longestMs) } } : {}),
   };
-  return { sampled, measured, workers, verdict: verdictOf(sampled, measured, span) };
+  return { sampled, measured, workers, verdict: verdictOf(sampled, measured, span, opts.light) };
 }
 /** The line a long-animation-frame script starts at: from the sampler's own
  *  name for it when that is unambiguous, else from its character offset. */
@@ -164,11 +171,12 @@ function positionOf(boot, doc, url, fn, char, positions) {
   return positions?.get(`${url}\t${char}`) ?? {};
 }
 
-function verdictOf(s, m, span) {
+function verdictOf(s, m, span, light) {
+  if (light) return { kind: 'unknown', text: 'light capture, CPU sampling disabled' };
   const pct = (x) => `${Math.round(100 * x / span)}%`;
   if (!s || s.unsampledMs > 0.5 * span) {
     const why = !s ? 'the sampler\'s clock was never mapped onto this frame\'s' : `${pct(s.unsampledMs)} of it was never sampled`;
-    if (m.scriptMs >= 0.5 * span) return { kind: 'main-thread-js', text: `main-thread script, by measured durations (${pct(m.scriptMs)}); ${why}` };
+    if (m.scriptMs >= 0.5 * span) return { kind: 'unknown', text: `inclusive script wall time, inner work unknown (${pct(m.scriptMs)}); ${why}` };
     return { kind: 'unknown', text: `cause not established: ${why}` };
   }
   if (s.jsMs >= 0.5 * span) {
@@ -176,9 +184,9 @@ function verdictOf(s, m, span) {
     return s.top[0].share >= 0.1 ? { kind: 'main-thread-js', text: `main-thread JavaScript (~${pct(s.jsMs)})`, lead: true }
       : { kind: 'main-thread-js', text: `main-thread JavaScript (~${pct(s.jsMs)}) spread over ${s.functions} functions, none above ${pct(0.1 * span)}` };
   }
-  if (s.idleMs >= 0.5 * span) return { kind: 'idle', text: `the main thread was idle ~${pct(s.idleMs)} of it: not blocked by script. What it waited for (a timer, the network, a worker, the GPU or compositor) is not measured here` };
-  if (s.nativeMs >= 0.5 * span) return { kind: 'native', text: `browser-native main-thread work (~${pct(s.nativeMs)}: layout, paint, compile or a synchronous graphics call), which the sampler cannot name` };
-  if (s.recorderMs >= 0.25 * span) return { kind: 'recorder', text: `sloptimize's own recorder took ~${pct(s.recorderMs)} — re-measure with --no-slots` };
+  if (s.idleMs >= 0.5 * span) return { kind: 'idle', text: `the main thread was idle ~${pct(s.idleMs)} of it, not blocked by script during those samples. What it waited for (a timer, the network, a worker, the GPU or compositor) is not measured here` };
+  if (s.nativeMs >= 0.5 * span) return { kind: 'native', text: `native or unnamed samples (~${pct(s.nativeMs)}: layout, paint, compile or a synchronous graphics call), which the sampler cannot name` };
+  if (s.recorderMs >= 0.25 * span) return { kind: 'recorder', text: `recorder frames account for ~${pct(s.recorderMs)} of samples, possibly inside wrapped calls. Compare cadence with --light` };
   return { kind: 'mixed', text: `no single kind of work holds half of it (JS ~${pct(s.jsMs)}, native ~${pct(s.nativeMs)}, GC ~${pct(s.gcMs)}, idle ~${pct(s.idleMs)}, unsampled ${pct(s.unsampledMs)})` };
 }
 
@@ -231,7 +239,14 @@ export function analyzeBoot(boot, opts = {}) {
   };
   const segs = segmentsOf(rows.map((r) => r[0])), iv = segs.flat();
   const auto = slowBar(segs), barFps = opts.belowFps > 0 ? opts.belowFps : auto.barFps;
-  const evidence = (a, b) => evidenceFor(boot, doc, a, b, opts);
+  const clock = boot.clocks.get(doc.sid);
+  const main = boot.chunks.filter((c) => c.kind === 'main' && c.sid === doc.sid).map((c) => c.profile);
+  const sampleMain = (a, b, limit) => {
+    if (opts.light || clock === undefined) return null;
+    const off = clock + doc.timeOrigin;
+    return sampleWindow(main, a + off, b + off, opts.intervalMs, limit);
+  };
+  const evidence = (a, b) => evidenceFor(boot, doc, a, b, opts, sampleMain);
   const incidents = [];
   for (const seg of segs) for (const x of slowIntervals(seg, barFps)) {
     const cut = !x.recovered && isHidden(x.to, x.to + 100) && x.to < end - 1;
@@ -241,8 +256,9 @@ export function analyzeBoot(boot, opts = {}) {
     const prev = incidents[i - 1], next = incidents[i + 1];
     const a = Math.max(x.seg[0].from, x.from - BEFORE_MS, prev?.seg === x.seg ? prev.to : 0), b = Math.min(x.seg.at(-1).to, x.to + AFTER_MS, next?.seg === x.seg ? next.from : Infinity);
     x.fps = { before: x.from > a ? fpsIn(x.seg, a, x.from) : null, during: r1(x.frames * 1000 / (x.to - x.from)), after: x.recovered ? fpsIn(x.seg, x.to, b) : null };
+    if (x.status !== 'recovered') x.localImprovement = localImprovement(x.seg, x.worst, x.to);
     x.evidence = evidence(x.from, x.to);
-    x.worst.sampled = x.evidence.sampled ? sampledLead(evidence(x.worst.from, x.worst.to).sampled) : null;
+    x.worst.sampled = x.evidence.sampled ? sampledLead(sampleMain(x.worst.from, x.worst.to)) : null;
     x.phases = phasesIn(doc.phases, x.from, x.to);
     delete x.seg; delete x.recovered;
   });
@@ -259,19 +275,28 @@ export function analyzeBoot(boot, opts = {}) {
   const drawn = rows.filter((r) => r[1] > 0).map((r) => r[0]), drawGaps = [];
   if (drawn.length >= 10) for (const seg of segmentsOf(drawn)) for (const x of slowIntervals(seg, barFps)) {
     if (incidents.some((i) => overlap(i.from, i.to, x.from, x.to) > 0.3 * (x.to - x.from))) continue;
-    const s = evidence(x.from, x.to).sampled;
+    const s = sampleMain(x.from, x.to);
     drawGaps.push({ from: x.from, to: x.to, recovered: x.recovered, drawnFps: r1(x.frames * 1000 / (x.to - x.from)), rafFps: fpsIn(iv, x.from, x.to), idleShare: s ? +(s.idleMs / (x.to - x.from)).toFixed(2) : null });
   }
   if (!rows.length && hiddenMs >= end - 1 && end > 0) diagnostics.push('the document was hidden for the whole recording, so the browser drew no frames — keep the window visible, or use --headless');
   else if (!rows.length && end > 0) diagnostics.push('no frame was ever drawn: the main thread stayed blocked, or this frame is display:none, zero-sized or off-screen');
   if (rows.length && !drawn.length) diagnostics.push(`no WebGL/WebGPU draw was seen in this frame${doc.canvases ? ' (a 2D canvas, or a renderer in a worker, is not counted)' : ' and it has no canvas'} — these fps are how often the browser COULD animate, not what a game drew`);
-  if (!boot.clocks.has(doc.sid)) diagnostics.push('sampled evidence is missing: this frame\'s clock was never mapped onto the sampler\'s (a very short run, or a page that never answered)');
+  diagnostics.push('Recorder and browser launch settings can affect cadence. Static or sparse draws cannot establish game FPS or presentation.');
+  if (opts.light) diagnostics.push('Light capture skips CPU sampling and slow WebGL probes.');
+  else if (!boot.clocks.has(doc.sid)) diagnostics.push('sampled evidence is missing: this frame\'s clock was never mapped onto the sampler\'s (a very short run, or a page that never answered)');
   if (!doc.loafSupported) diagnostics.push('this browser has no long-animation-frame timing (Chromium 123+), so scripts have no measured durations');
   if (doc.dropped) diagnostics.push(`${doc.dropped} log rows were over the recorder's limits and dropped`);
   const perSecond = [];
   // Whole seconds only: the last, partial one would read as a drop.
   for (let s = 0; (s + 1) * 1000 <= end && s < 60; s++) perSecond.push(isHidden(s * 1000, Math.min(end, s * 1000 + 1000)) ? null : rows.reduce((n, [t]) => n + (t >= s * 1000 && t < s * 1000 + 1000 ? 1 : 0), 0));
   return {
+    viewport: doc.viewport, webdriver: doc.webdriver,
+    captureMode: opts.light ? 'light' : 'full', drawFrames: drawn.length,
+    thresholdSource: opts.belowFps > 0 ? 'explicit' : 'automatic-24-to-30',
+    confidence: { cadence: 'rAF timestamps', samples: opts.light ? 'disabled' : clock === undefined ? 'unmapped' : main.length ? 'estimated' : 'missing', cause: 'unproven' },
+    limitations: ['Callback locations are entry points. Overlap alone does not establish call ancestry.',
+      'Synchronous WebGL wall time includes waits. GPU execution and cause are unknown. Timings overlap and must not be added.'],
+    slowWebGL: doc.gpu.filter((r) => r[3]).map(([at, ms, fn, stack]) => ({ at: r1(at), ms: r1(ms), fn, stack })),
     doc: { url: cleanUrl(doc.url), frame: doc.top ? 'page' : doc.sid ? 'iframe (own process)' : 'iframe', why },
     others: boot.docs.filter((d) => d !== doc && !/^about:/.test(d.url)).map((d) => ({ url: cleanUrl(d.url), frame: d.top ? 'page' : 'iframe', frames: d.frames.length, drew: drew(d) })),
     endMs: r1(end), windowed: end >= boot.windowMs - 50, hiddenMs, barFps, referenceFps: auto.referenceFps, perSecond, boot: bootGap, incidents, drawGaps, diagnostics,
@@ -301,7 +326,7 @@ export function createIncidentLog({ windowMs = INCIDENT_WINDOW_MS, ...opts } = {
       const top = rec.top !== false && !sid;
       const boot = top || !raw.length ? newBoot(rec.timeOrigin) : raw.at(-1);
       if (boot.docs.length >= MAX_DOCS) return;
-      boot.docs.push({ id: rec.doc, sid, ctx, top, url: String(rec.url ?? ''), timeOrigin: rec.timeOrigin, frames: [], phases: [], vis: [], loaf: [], longs: [], marks: [], gpu: [], canvases: 0, loafSupported: rec.loaf !== false, dropped: 0 });
+      boot.docs.push({ id: rec.doc, sid, ctx, top, viewport: rec.viewport, webdriver: rec.webdriver, url: String(rec.url ?? ''), timeOrigin: rec.timeOrigin, frames: [], phases: [], vis: [], loaf: [], longs: [], marks: [], gpu: [], canvases: 0, loafSupported: rec.loaf !== false, dropped: 0 });
     },
     add(rec) {
       const d = find((x) => x.id === rec.doc);
@@ -347,7 +372,7 @@ const fps = (x) => (x === null ? '—' : `${x}`);
 export function verdictText(e, nameOf = (f) => f.fn) {
   if (!e.verdict.lead) return e.verdict.text;
   const t = e.sampled.top[0], cb = t.via.at(-1);
-  return `${e.verdict.text}, most of it in ${nameOf(t)}${t.fn === '(anonymous)' && t.url ? ` at ${t.url.split('/').pop()}:${t.line}` : ''}${cb ? ` under ${nameOf(cb)}` : ''}`;
+  return `${e.verdict.text}, ${t.share >= 0.5 ? 'most of it in' : 'largest sampled leaf'} ${nameOf(t)}${t.fn === '(anonymous)' && t.url ? ` at ${t.url.split('/').pop()}:${t.line}` : ''}${cb ? ` under ${nameOf(cb)}` : ''}`;
 }
 /** One line per incident, for `report`. */
 export function incidentSummary(x) {
@@ -392,7 +417,11 @@ export function incidentLines(result, { maps = [] } = {}) {
     }
     if (m.scripts.length || m.longFrameMs || m.longTaskMs) {
       out.push(`     MEASURED (the same time seen again — do not add to the above): ${m.source === 'longtask' ? `long tasks ${dur(m.longTaskMs)}` : `long frames ${dur(m.longFrameMs)}, of it scripts ${dur(m.scriptMs)}, style/layout/paint/other ${dur(m.otherMs)}`}${m.forcedLayoutMs >= 1 ? ` (forced layout inside scripts ${dur(m.forcedLayoutMs)})` : ''}`);
-      for (const r of m.scripts) out.push(`       ${dur(r.ms)} ×${r.count} (longest ${dur(r.longestMs)})  ${where(r)} ${nameOf(r)}${r.invoker && r.invoker !== r.url ? `  [${r.invoker}]` : ''}`);
+      for (const r of m.scripts) {
+        out.push(`       entry point, inclusive ${dur(r.ms)} ×${r.count} (longest ${dur(r.longestMs)})  ${where(r)} ${nameOf(r)}${r.invoker && r.invoker !== r.url ? `  [${r.invoker}]` : ''}`);
+        const w = r.overlappingSamples;
+        out.push(`         largest overlap: ${w?.top.length ? w.top.map((f) => nameOf(f) + ' ' + where(f) + ' ~' + dur(f.ms)).join(', ') : 'inner work unknown'}${w ? ' · native/unnamed ~' + dur(w.nativeMs) + ' · unsampled ' + dur(w.unsampledMs) : ''}`);
+      }
     }
     if (m.gpuCalls.length) out.push(`     graphics calls (inside script time): ${m.gpuCalls.map((g) => `${g.fn} ×${g.count} ${dur(g.ms)}`).join(' · ')}`);
     if (m.gpuQueue) out.push(`     overlapping: WebGPU submit→done took up to ${dur(m.gpuQueue.longestMs)} (×${m.gpuQueue.count} over 50 ms) — a latency, not a cause`);
@@ -402,6 +431,9 @@ export function incidentLines(result, { maps = [] } = {}) {
   result.boots.forEach((b, i) => {
     out.push(`${result.boots.length > 1 ? `navigation ${i + 1} of ${result.boots.length}: ` : ''}${b.doc.url} — ${b.doc.frame}, chosen because ${b.doc.why}`);
     out.push(`  ${sec(b.endMs)} recorded from navigation${b.windowed ? ' (the timeline\'s window; later frames are not in it)' : ''} · slow = under ${b.barFps} fps${b.referenceFps ? ` (this run's good seconds reach ${b.referenceFps})` : ''}${b.hiddenMs ? ` · hidden ${dur(b.hiddenMs)}, excluded` : ''}`);
+    if (b.captureMode) out.push(`  ${b.captureMode} · ${b.drawFrames} frames with draws · ${b.limitations.join(' ')}`);
+    for (const g of [...(b.slowWebGL ?? [])].sort((a, b) => b.ms - a.ms).slice(0, 6))
+      out.push(`  synchronous WebGL ${g.fn} @ ${sec(g.at)}: ${dur(g.ms)} wall · ${g.stack.join(' ← ') || 'location unavailable'}`);
     if (b.perSecond.length) out.push(`  fps by second: ${b.perSecond.map((n) => (n === null ? 'hidden' : n)).join(' ')}`);
     if (b.boot && !b.boot.hidden) {
       out.push(`  navigation → first frame: ${dur(b.boot.to)}`);
@@ -411,11 +443,13 @@ export function incidentLines(result, { maps = [] } = {}) {
     b.incidents.forEach((x, n) => {
       out.push(`  INCIDENT ${n + 1}  ${x.kind === 'no-first-frame' ? 'NO FIRST FRAME  ' : ''}${incidentSummary(x)}${x.phases.length ? `  phase ${x.phases.map((p) => p.phase).slice(0, 3).join(', ')}` : ''}`);
       out.push(`     fps: before ${fps(x.fps.before)} · during ${fps(x.fps.during)} · after ${fps(x.fps.after)}`);
+      const gain = x.localImprovement;
+      if (gain) out.push(`     local improvement at ${sec(gain.from)}: ${gain.beforeFps} → ≥${gain.sustainedFps} fps for ≥1s, threshold recovery unconfirmed`);
       const w = x.worst;
-      out.push(`     worst gap: ${dur(w.ms)}${w.open ? ' and still open' : ''} at ${sec(w.from)}–${sec(w.to)}${w.sampled ? `, mostly ${nameOf(w.sampled)} ${where(w.sampled)} (~${dur(w.sampled.ms)})` : ''}`);
+      out.push(`     worst gap: ${dur(w.ms)}${w.open ? ' and still open' : ''} at ${sec(w.from)}–${sec(w.to)}${w.sampled ? `, leading sampled leaf ${nameOf(w.sampled)} ${where(w.sampled)} (~${dur(w.sampled.ms)})` : ''}`);
       show(x.evidence, x.to - x.from);
     });
-    for (const g of b.drawGaps.slice(0, 3)) out.push(`  NOT DRAWING  ${sec(g.from)} → ${sec(g.to)}: the page could animate (${fps(g.rafFps)} fps) but the game drew ${g.drawnFps} frames/s${g.idleShare !== null ? `, main thread ~${Math.round(100 * g.idleShare)}% idle` : ''} — its own pacing, a wait, or rendering on demand; not a blocked thread`);
+    for (const g of b.drawGaps.slice(0, 3)) out.push(`  NOT DRAWING  ${sec(g.from)} → ${sec(g.to)}: the page could animate (${fps(g.rafFps)} fps) but the game drew ${g.drawnFps} frames/s${g.idleShare !== null ? `, main thread ~${Math.round(100 * g.idleShare)}% idle` : ''} — possible pacing, a wait or rendering on demand, cause unknown`);
     for (const o of b.others.slice(0, 6)) out.push(`  also seen, not measured above: ${o.url} (${o.frame}, ${o.frames} frames, drew in ${o.drew})`);
     for (const d of b.diagnostics) out.push(`  note: ${d}`);
   });

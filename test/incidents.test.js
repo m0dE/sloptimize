@@ -274,7 +274,7 @@ test('the log is bounded, and a navigation starts a new boot without losing the 
 });
 
 // ── The page half ───────────────────────────────────────────────────────────
-function page(opts, { child = false, hidden = false } = {}) {
+function page(opts, { child = false, hidden = false, globals = {} } = {}) {
   const rafs = [], emitted = [], docL = {};
   let now = 0;
   const ctx = {
@@ -283,6 +283,7 @@ function page(opts, { child = false, hidden = false } = {}) {
     document: { visibilityState: hidden ? 'hidden' : 'visible', addEventListener: (e, f) => (docL[e] ??= []).push(f), querySelectorAll: () => [{}] },
     __sloptimizeEmit: (j) => emitted.push(JSON.parse(j)), Error, JSON, Math, Float64Array, Date, String,
   };
+  Object.assign(ctx, globals);
   if (child) ctx.parent = {};
   vm.createContext(ctx);
   vm.runInContext(buildInjectScript(opts), ctx);
@@ -394,4 +395,93 @@ test('tier 1: recorder.incidents() reads the same intervals off its ring, and mi
   assert.equal(got[0].worst.ms, 130);
   assert.equal(r.drainRecords({ final: true }).length, 0);
   assert.ok(before >= 0);
+});
+
+test('slow GL calls preserve receiver, result and throw, skip fast and nested calls, cap stacks and exclude payloads', () => {
+  let t = 0, calls = 0;
+  const payload = { private: 'never-serialize', toJSON() { throw Error(); } };
+  class GL {
+    getParameter() { calls++; t += 10; return this; }
+    texImage2D(data) { assert.equal(data, payload); return this.getParameter(); }
+    finish() { t++; }
+    readPixels() { t += 20; throw payload; }
+  }
+  class Canvas { getContext() { t += 200; return new GL(); } }
+  const p = page({ incidentMs: 3000 }, { globals: { WebGL2RenderingContext: GL, HTMLCanvasElement: Canvas,
+    performance: { now: () => t, timeOrigin: ORIGIN } } });
+  const canvas = new Canvas();
+  canvas.getContext('2d');
+  const gl = canvas.getContext('webgl2');
+  gl.finish();
+  assert.equal(gl.texImage2D(payload), gl);
+  assert.throws(() => gl.readPixels(), (e) => e === payload);
+  for (let i = 0; i < 70; i++) gl.getParameter();
+  assert.equal(calls, 71);
+  p.ctx.__sloptimizeFlush();
+  const log = p.logs().at(-1);
+  assert.equal(log.gpu.length, 64);
+  assert.equal(log.dropped, 9);
+  assert.deepEqual(log.gpu.slice(0, 3).map(([, d, fn]) => [fn, d]), [['getContext.webgl2', 200], ['texImage2D', 10], ['readPixels', 20]]);
+  assert.doesNotMatch(JSON.stringify(log), /never-serialize/);
+});
+
+test('LoAF entry covers inner samples only in its window, native gaps stay unnamed and GL wall is clipped', () => {
+  const rows = frames(SLOW);
+  const doc = { loaf: [[1200, 300, 0, 0, 0, [[1200, 200, 'onmessage', 'event-listener', 'game.js', 'wrapper', 1, 0]]]],
+    gpu: [[1, 20, 'finish', []], [1000, 300, 'texImage2D', ['http://h/game.js:2:3']]] };
+  const chunks = [chunk([[1100, 1200, ['distractor']], [1200, 1320, ['inner', 'wrapper']], [1320, 1400, ['(program)']], [1400, 1800, ['later']]])];
+  const b = boot({ rows, end: rows.at(-1)[0], doc, chunks });
+  const m = analyzeBoot(b).incidents[0].evidence.measured;
+  const r = m.scripts[0];
+  assert.equal(r.role, 'entry-point');
+  assert.deepEqual(r.overlappingSamples.top.map((f) => f.fn), ['inner']);
+  assert.equal(r.overlappingSamples.nativeMs, 80);
+  assert.equal(m.gpuCalls.length, 1);
+  assert.equal(m.gpuCalls[0].ms, 198);
+  assert.equal(m.scriptMs, 200);
+  b.clocks.clear();
+  const e = analyzeBoot(b).incidents[0].evidence;
+  assert.equal(e.measured.scripts[0].overlappingSamples, null);
+  assert.equal(e.verdict.kind, 'unknown');
+});
+
+test('a slow sustained improvement remains unresolved at 24, a frozen tail has none', () => {
+  const rows = frames([[24, 50], [1, 1700], [40, 58]]);
+  const b = boot({ rows, end: rows.at(-1)[0] });
+  const r = analyzeBoot(b);
+  assert.equal(r.barFps, 24);
+  assert.equal(r.incidents[0].status, 'unresolved');
+  assert.equal(r.incidents[0].localImprovement.sustainedFps, 17.2);
+  assert.equal(analyzeBoot(b, { belowFps: 16 }).incidents[0].status, 'recovered');
+  const frozen = analyzeBoot(boot({ rows, end: rows.at(-1)[0] + 3000 }));
+  assert.equal(frozen.incidents[0].localImprovement, null);
+});
+
+test('light capture injects child frames and resumes workers without any profiler', async () => {
+  const calls = [];
+  const send = async (m) => { calls.push(m); return {}; };
+  const p = createIncidentPipeline({ dir: tmp(), send, sendTo: (_, m) => send(m), log: () => {}, incidents: { light: true, source: 'RECORDER' } });
+  await p.start();
+  for (const type of ['iframe', 'worker']) p.onEvent('Target.attachedToTarget', { sessionId: type, targetInfo: { type }, waitingForDebugger: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  await p.stop();
+  assert.ok(calls.includes('Page.addScriptToEvaluateOnNewDocument'));
+  assert.equal(calls.filter((m) => m === 'Runtime.runIfWaitingForDebugger').length, 2);
+  assert.ok(!calls.some((m) => m.startsWith('Profiler.')));
+});
+
+test('GL stack retains line and column only on sanitized source locations, light leaves queries alone', () => {
+  let t = 0;
+  class GL { clientWaitSync() { t += 30; } }
+  const original = GL.prototype.clientWaitSync;
+  const globals = { WebGL2RenderingContext: GL, performance: { now: () => t, timeOrigin: ORIGIN } };
+  page({ incidentMs: 1000, light: true }, { globals });
+  assert.equal(GL.prototype.clientWaitSync, original);
+  const p = page({ incidentMs: 1000 }, { globals });
+  vm.runInContext('new WebGL2RenderingContext().clientWaitSync()', p.ctx,
+    { filename: 'http://user:password@h/bundle.js?token=private#fragment' });
+  p.ctx.__sloptimizeFlush();
+  const [row] = p.logs().at(-1).gpu;
+  assert.match(row[3][0], /^http:\/\/h\/bundle.js:1:\d+$/);
+  assert.doesNotMatch(JSON.stringify(row), /password|private|fragment/);
 });

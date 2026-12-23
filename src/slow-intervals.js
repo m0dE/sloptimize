@@ -89,3 +89,30 @@ export function fpsIn(iv, from, to) {
   for (const x of iv) if (!x.open && x.from >= from - 0.01 && x.to <= to + 0.01) { n++; if (x.from < a) a = x.from; if (x.to > b) b = x.to; }
   return n && b > a ? +(n * 1000 / (b - a)).toFixed(1) : null;
 }
+
+// A local change, independent of the recovery bar. Compare the second
+// ending at the worst gap with two consecutive half-second windows.
+export function localImprovement(iv, worst, until) {
+  if (worst.open) return null;
+  const k = iv.findIndex((x) => x.to === worst.to);
+  if (k < 0 || worst.to - iv[0].from < 1000) return null;
+  const before = iv.slice(0, k + 1).filter((x) => x.to > worst.to - 1000).length;
+  const floor = Math.max(before * 1.5, before + 4);
+  let start, half, n = 0, firstRate;
+  for (let i = k + 1; i < iv.length; i++) {
+    const x = iv[i];
+    if (x.open || x.to > until) break;
+    if (x.to - x.from > RECOVER_MAX_FRAME_MS) { start = half = undefined; n = 0; continue; }
+    start ??= x.from;
+    const elapsed = x.to - (half ?? start);
+    n++;
+    if (elapsed < 500) continue;
+    const rate = 1000 * n / elapsed;
+    n = 0;
+    if (rate < floor) { start = half = undefined; continue; }
+    if (half !== undefined) return { from: start, to: x.to, beforeFps: before, sustainedFps: +Math.min(firstRate, rate).toFixed(1) };
+    firstRate = rate;
+    half = x.to;
+  }
+  return null;
+}

@@ -345,6 +345,48 @@ timeline (above: abridged, file names illustrative). A plain `attach` keeps the 
 after each navigation (`--no-incidents` turns it off) and `report` prints
 its one-line summary. It all stays in `.sloptimize/incidents/` (SPEC §3.22).
 
+### Verify a startup change locally
+
+Set `GAME_URL` to the local host page that embeds the game. In Bash, use a
+fresh profile for each cold launch. The wrapper keeps the Chrome flags and
+window size fixed, including the path that determines `navigator.webdriver`.
+
+```bash
+runs=$(mktemp -d)
+export SLOPTIMIZE_BROWSER="$runs/chrome"
+cat > "$SLOPTIMIZE_BROWSER" <<'SH'
+#!/bin/sh
+exec /usr/bin/chromium --user-data-dir="$(mktemp -d)" --window-size=1280,800 "$@"
+SH
+chmod +x "$SLOPTIMIZE_BROWSER"
+capture_startup() {
+  node bin/sloptimize.mjs incidents --launch "${GAME_URL:?set GAME_URL}" \
+    --headless --port 19439 --duration 15 --dir "$runs" --json "${@:2}" > "$runs/$1.json"
+}
+capture_startup before-light --light
+capture_startup before-full
+capture_startup before-16 --below-fps 16
+echo "$runs"
+```
+
+Repeat with `after-` labels against the changed build. Alternate build order
+over several pairs. Hold input, scene, cache policy, Chrome version, renderer
+and machine load fixed. Check `boots[-1]` for the same `doc`, `viewport`,
+`webdriver`, `captureMode` and `barFps`. Compare `perSecond`, `drawFrames`,
+incident bounds, `worst.ms` and `status` within each mode. Use a common explicit
+bar if the automatic bars differ. A static menu with sparse draws can only
+establish browser cadence. For observer cost, alternate plain, light and
+full under identical launch flags and measure the same in-page rAF counter
+in all three. Software rendering results apply only to that setup.
+
+Light skips CPU profiling and slow GL probes while retaining frame selection,
+draw counts and browser timings. Use full to inspect `slowWebGL` even before
+the first frame. Follow the first available stack location and look for
+`evidence.measured.scripts[].overlappingSamples.top[].via` in the incident.
+Only use matching source maps. An entry point or idle sample alone leaves
+the cause open. See `confidence`, `limitations` and `diagnostics` before
+proposing a fix.
+
 ## Higher fidelity: the in-page feed (tier 1)
 
 One call per frame from wherever your loop already reads `renderer.info`:

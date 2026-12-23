@@ -1018,10 +1018,27 @@ hold none (§3.1's relative arm needs a fast median, its absolute arm a
 | measured | long-animation-frame scripts (Chromium 123+; long tasks before), `linkProgram`/pipeline calls, marks and measures | durations of the SAME time: never added to the sampled rows |
 | overlapping | worker threads' busy time, WebGPU submit→done over 50 ms | in parallel; never named as the cause |
 
-The verdict names JavaScript only when it holds half of the interval, and is
-`cause not established` when over half was unsampled and no measured script
-covers it. An idle main thread is said as idle: what it waited for is not
-measured, so no GPU, network or worker is blamed.
+The automatic threshold retains its 24 fps floor. For an unresolved or
+interrupted interval, `localImprovement` reports a separate observation.
+After the worst completed gap, two successive windows of at least 500 ms
+each must both reach 1.5× the previous rate and gain at least 4 fps over
+the second ending at that gap, with no frame over 250 ms. This leaves
+threshold status unchanged. An open worst gap has no improvement.
+
+Full captures time selected synchronous WebGL calls on the calling thread.
+`slowWebGL` retains up to 64 calls per document taking at least 8 ms,
+with up to five sanitized HTTP(S) or file locations. Context creation,
+queries, texture and buffer transfers, waits and readbacks require no extra
+GL work or argument capture. Only the outer timed call is recorded.
+`gpuCalls.ms` clips to the incident, while `longestMs` spans the whole call.
+Wall time can include driver waits or descheduling. GPU cause remains unknown.
+
+Long animation frame locations identify entry points. For each of the five
+leading entries, the largest clipped invocation gets a separate sample
+breakdown when clocks align. Check the caller chain for nesting. Native,
+idle and missing samples leave gaps. Inclusive script duration alone cannot
+identify JavaScript self time. With `--light`, all targets skip profiling
+and CPU evidence is unavailable.
 
 **Which document.** The recorder runs in every frame. The one that drew the
 most (WebGL/WebGPU) is the game; the rest are listed. An iframe in another

@@ -318,6 +318,7 @@ export function createIncidentPipeline(opts) {
     return rec;
   };
   if (typeof send !== 'function') throw new Error('createIncidentPipeline: send is required');
+  const light = !!opts.incidents?.light;
   const samplingIntervalUs = opts.samplingIntervalUs ?? SAMPLING_INTERVAL_US;
   const floorMs = opts.attributeFloorMs ?? ATTRIBUTE_FLOOR_MS;
   const cooldownMs = opts.attributeCooldownMs ?? ATTRIBUTE_COOLDOWN_MS;
@@ -331,13 +332,13 @@ export function createIncidentPipeline(opts) {
   // The whole run's samples (runs.js): every chunk is folded before it is
   // dropped, credited to the phase the page was last heard in. Written at
   // most every RUN_WRITE_MS and always on stop — a crash loses seconds.
-  const run = opts.runs === false ? null : createRunFold({ session, build, intervalUs: samplingIntervalUs });
+  const run = light || opts.runs === false ? null : createRunFold({ session, build, intervalUs: samplingIntervalUs });
   // What this run is measured UNDER (conditions.js): the instrument and its
   // settings from here, the display/device/GPU from the page's `conditions`
   // records. Kept in the run file and written to the ledger on every change,
   // so compare and check can refuse two runs that do not compare.
   const coverage = opts.coverage === true;
-  const conditions = { v: 1, instrument: 'attach', mode: coverage ? 'coverage' : 'timing', ...(coverage ? {} : { sampler: { intervalUs: samplingIntervalUs } }), ...(opts.conditions ?? {}) };
+  const conditions = { v: 1, instrument: 'attach', mode: light ? 'light' : coverage ? 'coverage' : 'timing', ...(coverage || light ? {} : { sampler: { intervalUs: samplingIntervalUs } }), ...(opts.conditions ?? {}) };
   if (regime !== 'unknown') conditions.regime = regime;
   const heapOpts = opts.heap ?? {};
   if (heapOpts.gc || heapOpts.snapshots) conditions.soak = { ...(heapOpts.gc ? { forcedGc: true } : {}), ...(heapOpts.snapshots ? { heapSnapshots: true } : {}) };
@@ -501,12 +502,17 @@ export function createIncidentPipeline(opts) {
       // chunks go to the incident timeline only (the run file stays the
       // page's and its workers').
       const frame = targetInfo.type === 'iframe' && !!incidents && !!opts.incidents.source && [...workers.values()].filter((w) => w.frame).length < MAX_FRAMES;
-      if (!(WORKER_TYPES.has(targetInfo.type) || frame) || !profiling || closing) return;
+      if (!(WORKER_TYPES.has(targetInfo.type) || frame) || (light ? !frame : !profiling) || closing) return;
       const to = (m, p) => sendTo(sessionId, m, p);
       if (frame) {
         await to('Runtime.enable'); await to('Page.enable');
         await to('Runtime.addBinding', { name: '__sloptimizeEmit' });
         await to('Page.addScriptToEvaluateOnNewDocument', { source: opts.incidents.source });
+        if (light) {
+          workers.set(sessionId, { frame });
+          await to('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+          return;
+        }
       }
       // Before its first instruction: the sim's tick marks have somewhere to go.
       if (!frame) { try { await to('Runtime.evaluate', { expression: WORKER_TICKS_SRC, silent: true }); } catch { /* marks unavailable */ } }
@@ -774,14 +780,16 @@ export function createIncidentPipeline(opts) {
       snapTimer?.unref?.();
     }
     if (coverage) { await startCoverage(); return; }
-    await send('Profiler.enable');
-    await send('Profiler.setSamplingInterval', { interval: samplingIntervalUs });
-    // The anchor first: its start is the one heap walk of the session.
-    await anchorPage();
-    await send('Profiler.start');
-    profiling = true;
-    arm();
-    armAnchor();
+    if (!light) {
+      await send('Profiler.enable');
+      await send('Profiler.setSamplingInterval', { interval: samplingIntervalUs });
+      // The anchor first: its start is the one heap walk of the session.
+      await anchorPage();
+      await send('Profiler.start');
+      profiling = true;
+      arm();
+      armAnchor();
+    }
     if (sendTo) {
       try { await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }); }
       catch (e) { log(`workers not profiled: ${e?.message ?? e}`); }
@@ -810,7 +818,7 @@ export function createIncidentPipeline(opts) {
     if (coverage && !coverageTaken) { coverageTaken = true; await writeCoverage(); }
     if (anchorTimer !== null) { clearT(anchorTimer); anchorTimer = null; }
     if (workerTimer !== null) { clearT(workerTimer); workerTimer = null; }
-    if (workers.size) await rotateWorkers(true);
+    if (!light && workers.size) await rotateWorkers(true);
     if (!profiling) { writeRun(true); writeIncidents(); return; }
     profiling = false;
     try {

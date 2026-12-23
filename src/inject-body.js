@@ -111,6 +111,7 @@ let sessionCreates = 0;
 // them. A push per frame while the window is open, nothing after. Each
 // document says who it is: an embedded game and the page around it both run
 // this, on two clocks.
+const light = typeof __sloptimizeOpts !== 'undefined' && __sloptimizeOpts.light;
 const INC_MS = (typeof __sloptimizeOpts !== 'undefined' && +__sloptimizeOpts.incidentMs) || 0;
 const INC_BATCH_MS = 500, INC_ROWS = 1000;
 const docId = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
@@ -183,6 +184,51 @@ function rollingMedian() {
   return medianCache;
 }
 
+// Wall time on the calling thread. No argument serialization, extra queries
+// or fences. Keep only source locations from Chromium's stack, after timing.
+let glTiming = false, slowCalls = 0;
+function noteSlowGL(start, ms, fn) {
+  if (slowCalls++ >= 64) { incDropped++; return; }
+  const stack = [];
+  try {
+    for (const line of new Error().stack.split('\n').slice(3, 8)) {
+      const m = line.match(/^\s*at (?:[^()]* \()?((?:https?|file):\/\/[^\s()]+):(\d+):(\d+)\)?$/);
+      if (m) stack.push(m[1].replace(/[?#].*/, '').replace(/^(\w+:\/\/)[^/]*@/, '$1').slice(0, 240) + ':' + m[2] + ':' + m[3]);
+    }
+  } catch { /* custom stack formatter */ }
+  incNote('gpu', [start, ms, fn, stack]);
+}
+function timeGL(proto, fn) {
+  try { installGLTimer(proto, fn); } catch { /* locked prototype */ }
+}
+function installGLTimer(proto, fn) {
+  const original = proto?.[fn];
+  if (typeof original !== 'function') return;
+  proto[fn] = function () {
+    if (!inc || glTiming || (fn === 'getContext' && arguments[0] !== 'webgl' &&
+        arguments[0] !== 'webgl2' && arguments[0] !== 'experimental-webgl')) return original.apply(this, arguments);
+    const start = performance.now();
+    if (start >= INC_MS) return original.apply(this, arguments);
+    glTiming = true;
+    try { return original.apply(this, arguments); }
+    finally {
+      glTiming = false;
+      const ms = performance.now() - start;
+      if (ms >= 8) noteSlowGL(start, ms, fn === 'getContext' ? fn + '.' + arguments[0] : fn);
+    }
+  };
+}
+if (inc && !light) {
+  for (const canvas of [globalThis.HTMLCanvasElement, globalThis.OffscreenCanvas]) timeGL(canvas?.prototype, 'getContext');
+  for (const ctx of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
+    for (const fn of ['getParameter', 'getExtension', 'getSupportedExtensions', 'getShaderParameter', 'getProgramParameter',
+      'getQueryParameter', 'getSyncParameter', 'checkFramebufferStatus', 'getError', 'getBufferSubData', 'readPixels',
+      'clientWaitSync', 'waitSync', 'finish', 'flush', 'compileShader', 'bufferData', 'bufferSubData',
+      'texImage2D', 'texImage3D', 'texSubImage2D', 'texSubImage3D', 'compressedTexImage2D', 'compressedTexImage3D',
+      'compressedTexSubImage2D', 'compressedTexSubImage3D', 'texStorage2D', 'texStorage3D', 'generateMipmap']) timeGL(ctx?.prototype, fn);
+  }
+}
+
 // ── Graphics-API wraps: the engine-free counters ────────────────────────────
 try {
   if (typeof GPURenderPassEncoder !== 'undefined') {
@@ -191,7 +237,7 @@ try {
     rp.draw = function (v, ...a) { gpu.draws++; gpu.triangles += Math.floor((v ?? 0) / 3) * ((a[0] ?? 1)); return d.call(this, v, ...a); };
     rp.drawIndexed = function (n, ...a) { gpu.draws++; gpu.triangles += Math.floor((n ?? 0) / 3) * ((a[0] ?? 1)); return di.call(this, n, ...a); };
   }
-  if (typeof GPUDevice !== 'undefined') {
+  if (!light && typeof GPUDevice !== 'undefined') {
     const dp = GPUDevice.prototype;
     for (const fn of ['createRenderPipeline', 'createRenderPipelineAsync', 'createComputePipeline', 'createShaderModule']) {
       const orig = dp[fn];
@@ -215,7 +261,7 @@ try {
       };
     }
   }
-  if (typeof GPU !== 'undefined' && typeof GPU.prototype.requestAdapter === 'function') {
+  if (!light && typeof GPU !== 'undefined' && typeof GPU.prototype.requestAdapter === 'function') {
     const ra = GPU.prototype.requestAdapter;
     GPU.prototype.requestAdapter = function (...a) {
       const r = ra.apply(this, a);
@@ -223,7 +269,7 @@ try {
       return r;
     };
   }
-  if (typeof GPUQueue !== 'undefined') {
+  if (!light && typeof GPUQueue !== 'undefined') {
     const wb = GPUQueue.prototype.writeBuffer;
     GPUQueue.prototype.writeBuffer = function (...a) {
       const data = a[2];
@@ -249,7 +295,7 @@ try {
     };
   }
   // Live WebGPU objects: destroy() counts out, as collection does.
-  if (typeof GPUDevice !== 'undefined') {
+  if (!light && typeof GPUDevice !== 'undefined') {
     for (const [fn, kind, Cls] of [['createBuffer', 'buffers', globalThis.GPUBuffer], ['createTexture', 'textures', globalThis.GPUTexture]]) {
       const orig = GPUDevice.prototype[fn];
       if (typeof orig !== 'function') continue;
@@ -289,7 +335,7 @@ try {
     wrap(p, 'drawElementsInstanced', (m, n, type, off, inst) => drew(m, n, inst));
     wrap(p, 'drawRangeElements', (m, start, end, n) => drew(m, n));
     // Live object counts: create* hands the object out, delete* takes it back.
-    for (const [noun, kind] of [['Buffer', 'buffers'], ['Texture', 'textures'], ['Program', 'programs'], ['Shader', 'shaders'],
+    if (!light) for (const [noun, kind] of [['Buffer', 'buffers'], ['Texture', 'textures'], ['Program', 'programs'], ['Shader', 'shaders'],
       ['Framebuffer', 'framebuffers'], ['Renderbuffer', 'renderbuffers'], ['VertexArray', 'vertexArrays']]) {
       const mk = p[`create${noun}`], rm = p[`delete${noun}`];
       if (typeof mk === 'function' && !mk.__sloptimize) { p[`create${noun}`] = function () { const o = mk.apply(this, arguments); born(kind, o); return o; }; p[`create${noun}`].__sloptimize = true; }
@@ -299,7 +345,7 @@ try {
     // creation ledger the WebGPU pipeline wraps keep, so a WebGL compile
     // stall classifies as shader-compile and names its call site.
     const link = p.linkProgram;
-    if (typeof link === 'function' && !link.__sloptimize) {
+    if (!light && typeof link === 'function' && !link.__sloptimize) {
       p.linkProgram = function (...a) {
         gpu.creates++; sessionCreates++;
         if (!glSeen) glSeen = this;
@@ -307,7 +353,10 @@ try {
         try { return link.apply(this, a); }
         finally {
           const ms = +(performance.now() - t0).toFixed(2);
-          incNote('gpu', [+t0.toFixed(1), ms, 'linkProgram']);
+          if (!glTiming && inc) {
+            if (ms >= 8 && t0 < INC_MS && slowCalls < 64) noteSlowGL(t0, ms, 'linkProgram');
+            else incNote('gpu', [+t0.toFixed(1), ms, 'linkProgram']);
+          }
           if (sessionCreates <= 500) {
             emit({ type: 'gpu-create', at: new Date().toISOString(), fn: 'linkProgram', ms,
               stack: (new Error().stack || '').split('\n').slice(2, 7).join('\n') });
@@ -523,6 +572,7 @@ globalThis.__sloptimizeKnob = function (name, set) {
 
 // Attach calls this as it stops: the last ticks and the open span are not lost.
 globalThis.__sloptimizeFlush = function () {
+  if (light) return incFlush(performance.now());
   flushTicks(); snapshotSpan();
   incFlush(performance.now());
   // The last window's sim tick marks (they otherwise ride the next profile record).
@@ -535,6 +585,7 @@ globalThis.__sloptimizeFlush = function () {
 function readGpuName() {
   try {
     if (glSeen) {
+      glTiming = true;
       const ext = glSeen.getExtension('WEBGL_debug_renderer_info');
       const r = ext ? glSeen.getParameter(ext.UNMASKED_RENDERER_WEBGL) : glSeen.getParameter(glSeen.RENDERER);
       if (typeof r === 'string' && r) return r.slice(0, 160);
@@ -545,6 +596,7 @@ function readGpuName() {
       if (s) return `WebGPU ${s}`.slice(0, 160);
     }
   } catch { /* a context lost or a browser that refuses */ }
+  finally { glTiming = false; }
   return undefined;
 }
 
@@ -700,6 +752,7 @@ function tick(ts) {
       if (ts - incAt >= INC_BATCH_MS) { incAt = ts; incFlush(); }
     }
   }
+  if (light) { gpu.draws = gpu.triangles = 0; return; }
   if (lastRaf < 0) { lastRaf = ts; return; }
   const frameMs = ts - lastRaf, frameFrom = lastRaf;
   lastRaf = ts;
@@ -791,7 +844,7 @@ function tick(ts) {
 // between two runs of the same build. On a timer, not the rAF: a hidden page
 // still beats (with no frame numbers, because it drew none).
 try {
-  setInterval(() => {
+  if (!light) setInterval(() => {
     // `programs` here is creations since the page loaded (links + pipelines);
     // tier 1's is the engine's live count. Both only grow when a compile ran.
     const rec = { type: 'heartbeat', at: new Date().toISOString(), tier: 0, programs: sessionCreates };
@@ -824,4 +877,5 @@ try {
   document.addEventListener('visibilitychange', () => { lastRaf = -1; flushTicks(); incNote('vis', [+performance.now().toFixed(1), document.visibilityState]); });
 } catch { /* no document */ }
 emit({ type: 'armed', at: new Date().toISOString(), url: location.href, ...(isTop ? {} : { top: false }),
-  ...(INC_MS > 0 ? { doc: docId, timeOrigin: performance.timeOrigin, loaf: incLoaf } : {}) });
+  ...(INC_MS > 0 ? { doc: docId, timeOrigin: performance.timeOrigin, loaf: incLoaf,
+    viewport: [globalThis.innerWidth, globalThis.innerHeight], webdriver: globalThis.navigator?.webdriver } : {}) });
