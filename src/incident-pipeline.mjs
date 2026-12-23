@@ -14,7 +14,7 @@ import { mintSession } from './cloud-sink.js';
 import { createRunFold, hotLines } from './runs.js';
 import { createTickLog } from './ticks.js';
 import { findCadences, periodText } from './periodic.js';
-import { createIncidentLog, incidentSummary, verdictText } from './incidents.js';
+import { createIncidentLog, glOverlaps, isGLWrapper, incidentSummary, verdictText } from './incidents.js';
 import { enclosingClasses, sharedNames, qualifiedName } from './qualify.js';
 
 /** M-A1 — incident identity. One CAUSE investigates once: cluster key is the
@@ -64,7 +64,8 @@ export function topFramesFromProfile(profile, limit = 5) {
   eachSample(asParts(profile), (n, us, prof) => {
     if (!n) return;
     const f = n.callFrame ?? {};
-    if (NOT_NAMED.has(f.functionName)) return;
+    // A timer around a native call is never an application leaf to cluster.
+    if (NOT_NAMED.has(f.functionName) || isGLWrapper(f)) return;
     const line = (f.lineNumber ?? 0) + 1;
     // The column too: a minified bundle has every function on line 1, many
     // of them `e` or anonymous — one row each, as the run fold keys them.
@@ -1052,6 +1053,11 @@ export function createIncidentPipeline(opts) {
   function placeRecord(rec, from) {
     const doc = incidents?.docAt(from.sid, from.ctx), top = incidents?.top;
     if (!doc) return false;
+    // Join on the emitting document's clock before shifting iframe spans.
+    if (rec.type === 'hitch' && rec.frameSpan?.length === 2) {
+      const hit = glOverlaps(doc, ...rec.frameSpan)[0];
+      if (hit) rec.glOverlap = { fn: hit.fn, overlapMs: hit.overlapMs };
+    }
     if (!doc.top && !from.sid && top) {
       const by = doc.timeOrigin - top.timeOrigin, move = (t) => +(t + by).toFixed(1);
       if (Array.isArray(rec.frameSpan)) rec.frameSpan = rec.frameSpan.map(move);
@@ -1214,7 +1220,11 @@ export function createIncidentPipeline(opts) {
         rec.cluster = { key, count: 1, new: true };
         // The PUSH edge: only a NEW cause reaches stdout (the agent's wake
         // line) — M-A1's exit criterion made mechanical.
-        log(`INCIDENT ${key} — ${rec.frameMs}ms, top: ${top ?? 'unattributed'}`);
+        const gl = rec.glOverlap;
+        const detail = gl ? `${gl.fn} overlaps ${gl.overlapMs}ms wall (synchronous call, GPU cause unknown)`
+          : top ? `${guess === 'shader-compile' ? 'creation entry point' : 'sampled lead'}: ${top}`
+            : incidents ? 'no sampled lead' : 'top: unattributed';
+        log(`INCIDENT ${key} — ${rec.frameMs}ms, ${detail}`);
         if (opts.onNewCluster) { try { await opts.onNewCluster(rec, key); } catch (e) { rec.hookError = String(e?.message ?? e); } }
       }
       appendFileSync(join(dir, 'perf.jsonl'), JSON.stringify(rec) + '\n');

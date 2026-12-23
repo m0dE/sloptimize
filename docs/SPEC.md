@@ -1014,7 +1014,7 @@ hold none (§3.1's relative arm needs a fast median, its absolute arm a
 
 | | what it is | how it may be read |
 |---|---|---|
-| sampled | the 10 ms sampler, clipped at both ends; a sample stands for at most 50 ms | an ESTIMATE; JS + native + GC + idle + recorder + unsampled = the interval |
+| sampled | the 10 ms sampler, clipped at both ends; a sample stands for at most 50 ms | an ESTIMATE; JS + native + GC + idle + recorder + wrapped GL + unsampled = the interval |
 | measured | long-animation-frame scripts (Chromium 123+; long tasks before), `linkProgram`/pipeline calls, marks and measures | durations of the SAME time: never added to the sampled rows |
 | overlapping | worker threads' busy time, WebGPU submit→done over 50 ms | in parallel; never named as the cause |
 
@@ -1032,6 +1032,17 @@ queries, texture and buffer transfers, waits and readbacks require no extra
 GL work or argument capture. Only the outer timed call is recorded.
 `gpuCalls.ms` clips to the incident, while `longestMs` spans the whole call.
 Wall time can include driver waits or descheduling. GPU cause remains unknown.
+
+`worst.slowWebGL` lists direct calls intersecting the worst gap even when
+CPU samples are absent. Each row gives full wall `ms`, clipped `overlapMs`
+and the available call site. `sampled.wrappedGLMs` counts only the part of
+a GL timer leaf sample within the union of measured slow calls on the
+selected document's mapped clock. The rest of that leaf and recorder helpers
+remain in `recorderMs`. Neither bucket establishes instrumentation overhead.
+Never add wall durations to samples or fill unsampled gaps with them.
+
+`viewport` reports the selected document's inner width and height in CSS
+pixels at the last timeline flush. It is `null` if unavailable or zero.
 
 Long animation frame locations identify entry points. For each of the five
 leading entries, the largest clipped invocation gets a separate sample

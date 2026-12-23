@@ -138,7 +138,7 @@ test('sampled time is clipped to the interval and partitions it: the blocker lea
   assert.equal(s.top[0].line, 5);
   assert.ok(Math.abs(s.top[0].ms - 2400) <= 10);
   assert.ok(!s.top.some((f) => /Distractor/.test(f.fn)));
-  const parts = s.jsMs + s.nativeMs + s.gcMs + s.idleMs + s.recorderMs + s.unsampledMs;
+  const parts = s.jsMs + s.nativeMs + s.gcMs + s.idleMs + s.recorderMs + s.wrappedGLMs + s.unsampledMs;
   assert.ok(Math.abs(parts - (x.to - x.from)) < 1, `parts ${parts} sum to the interval ${x.to - x.from}`);
   assert.equal(x.evidence.verdict.kind, 'main-thread-js');
 });
@@ -484,4 +484,75 @@ test('GL stack retains line and column only on sanitized source locations, light
   const [row] = p.logs().at(-1).gpu;
   assert.match(row[3][0], /^http:\/\/h\/bundle.js:1:\d+$/);
   assert.doesNotMatch(JSON.stringify(row), /password|private|fragment/);
+});
+
+test('GL wrapper samples split at exact interval edges, preserving recorder work, other leaves and holes', () => {
+  const rows = frames([[1, 1000], [90, 16]]);
+  const p = chunk([[100, 700, ['sloptimizeGLCall']], [700, 750, ['flush']],
+    [750, 800, ['app', 'sloptimizeGLCall']], [800, 850, ['(program)']],
+    [850, 900, ['(idle)']], [900, 1000, ['sloptimizeGLCall']]]);
+  for (const { callFrame: f } of p.nodes) {
+    if (['sloptimizeGLCall', 'flush'].includes(f.functionName)) f.url = 'sloptimize-recorder.js';
+  }
+  const gpu = [[305, 80, 'nested', []], [105, 809, 'getContext.webgl2', ['http://h/game.js:1:2']],
+    [1000, 100, 'readPixels', []], [950, 50, 'queue'], [925, 40, 'createShaderModule']];
+  const loaf = [[100, 1000, 0, 0, 0, [[100, 1000, 'onmessage', 'event-listener', 'game.js', 'entry', 1, 0]]]];
+  const b = boot({ rows, end: rows.at(-1)[0], chunks: [p], doc: { gpu, loaf } });
+  const x = analyzeBoot(b).incidents[0];
+  const s = x.evidence.sampled;
+  // [105,700) and [900,914) only. The nested interval is already covered.
+  assert.equal(s.wrappedGLMs, 609);
+  assert.equal(s.recorderMs, 141);
+  assert.equal(s.jsMs, 50);
+  assert.equal(s.nativeMs, 50);
+  assert.equal(s.idleMs, 50);
+  assert.equal(s.unsampledMs, 100);
+  assert.equal(x.evidence.verdict.kind, 'wrapped-gl');
+  assert.equal(x.evidence.measured.scripts[0].overlappingSamples.wrappedGLMs, 609);
+  b.docs[0].gpu = [[700, 200, 'finish', []]];
+  const separate = analyzeBoot(b).incidents[0].evidence.sampled;
+  assert.equal(separate.wrappedGLMs, 0);
+  assert.equal(separate.recorderMs, 750);
+});
+
+test('worst gap carries only intersecting GL wall time even with missing or mismatched sampler clocks', () => {
+  const rows = frames([[1, 1000], [90, 16]]);
+  const gpu = [[0, 100, 'early', []], [80, 775, 'getContext.webgl2', ['http://h/game.js:5:2']], [1100, 30, 'late', []]];
+  const b = boot({ rows, end: rows.at(-1)[0], chunks: [chunk([[100, 1100, ['unrelated']]])], doc: { gpu } });
+  b.clocks.set('', PROF - ORIGIN + 5000);
+  const x = analyzeBoot(b).incidents[0];
+  assert.equal(x.evidence.sampled.unsampledMs, 1000);
+  assert.equal(x.evidence.sampled.wrappedGLMs, 0);
+  assert.equal(x.worst.sampled, null);
+  assert.deepEqual(x.worst.slowWebGL, [{ fn: 'getContext.webgl2', at: 80, ms: 775, overlapMs: 755, stack: ['http://h/game.js:5:2'] }]);
+  b.clocks.clear();
+  const r = analyzeBoot(b);
+  assert.equal(r.incidents[0].evidence.sampled, null);
+  assert.deepEqual(r.incidents[0].worst.slowWebGL, x.worst.slowWebGL);
+  assert.match(incidentLines({ boots: [r] }).join('\n'), /755 ms of 775 ms wall overlaps gap/);
+});
+
+test('iframe viewport comes from the flushed document, with explicit null before layout', () => {
+  const p = page({ incidentMs: 5000 }, { child: true, globals: { innerWidth: 0, innerHeight: 0 } });
+  const log = createIncidentLog();
+  log.armed(p.emitted.find((r) => r.type === 'armed'), { sid: 'frame' });
+  p.frame(510);
+  log.add(p.logs().at(-1));
+  assert.equal(log.result().boots[0].viewport, null);
+  p.ctx.innerWidth = 710;
+  p.ctx.innerHeight = 419;
+  p.ctx.__sloptimizeFlush();
+  log.add(p.logs().at(-1));
+  assert.deepEqual(log.result().boots[0].viewport, [710, 419]);
+});
+
+test('live hitch reports direct overlap on the iframe clock before moving the span', async () => {
+  const logs = [];
+  const p = createIncidentPipeline({ dir: tmp(), log: (s) => logs.push(s), send: async () => ({}), incidents: {} });
+  await p.onRecord({ type: 'armed', doc: 'top', timeOrigin: ORIGIN }, { ctx: 1 });
+  await p.onRecord({ type: 'armed', doc: 'child', timeOrigin: ORIGIN + 2000, top: false }, { ctx: 2 });
+  await p.onRecord({ type: 'incident-log', doc: 'child', gpu: [[300, 500, 'texImage2D', []]] }, { ctx: 2 });
+  await p.onRecord({ type: 'hitch', frameSpan: [250, 750], frameMs: 500, classification: [{ guess: 'long-script' }] }, { ctx: 2 });
+  assert.match(logs.join('\n'), /texImage2D overlaps 450ms wall/);
+  assert.doesNotMatch(logs.join('\n'), /top: unattributed/);
 });

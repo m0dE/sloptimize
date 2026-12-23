@@ -129,6 +129,8 @@ function incFlush(end) {
   // Entries the browser has queued but not delivered yet.
   for (const [o, take] of incObservers) { try { take(o.takeRecords()); } catch { /* gone */ } }
   const rec = { type: 'incident-log', doc: docId, ...inc };
+  // An out-of-process iframe may still be 0 × 0 at document creation.
+  rec.viewport = [globalThis.innerWidth, globalThis.innerHeight];
   try { rec.canvases = document.querySelectorAll('canvas').length; } catch { /* no document */ }
   if (incDropped) { rec.dropped = incDropped; incDropped = 0; }
   if (end !== undefined) rec.end = +end.toFixed(1);
@@ -204,7 +206,7 @@ function timeGL(proto, fn) {
 function installGLTimer(proto, fn) {
   const original = proto?.[fn];
   if (typeof original !== 'function') return;
-  proto[fn] = function () {
+  proto[fn] = function sloptimizeGLCall() {
     if (!inc || glTiming || (fn === 'getContext' && arguments[0] !== 'webgl' &&
         arguments[0] !== 'webgl2' && arguments[0] !== 'experimental-webgl')) return original.apply(this, arguments);
     const start = performance.now();
@@ -346,14 +348,17 @@ try {
     // stall classifies as shader-compile and names its call site.
     const link = p.linkProgram;
     if (!light && typeof link === 'function' && !link.__sloptimize) {
-      p.linkProgram = function (...a) {
+      p.linkProgram = function sloptimizeGLCall(...a) {
         gpu.creates++; sessionCreates++;
         if (!glSeen) glSeen = this;
         const t0 = performance.now();
+        const nested = glTiming;
+        glTiming = true;
         try { return link.apply(this, a); }
         finally {
+          glTiming = nested;
           const ms = +(performance.now() - t0).toFixed(2);
-          if (!glTiming && inc) {
+          if (!nested && inc) {
             if (ms >= 8 && t0 < INC_MS && slowCalls < 64) noteSlowGL(t0, ms, 'linkProgram');
             else incNote('gpu', [+t0.toFixed(1), ms, 'linkProgram']);
           }
@@ -775,6 +780,8 @@ function tick(ts) {
   const paced = pacing !== null && frameMs <= pacing.bandMs[1] && frameMs <= ABS_HITCH_MS;
   if (paced && frameMs > Math.max(2 * median, MIN_HITCH_MS)) pacedWin++;
   else if (frameMs > ABS_HITCH_MS || (count > 60 && frameMs > Math.max(2 * median, MIN_HITCH_MS))) {
+    // Deliver pending direct evidence before the hitch's live summary.
+    if (inc?.gpu?.some((row) => row[3])) incFlush();
     emit({
       type: 'hitch', at: new Date().toISOString(), frame: frameNo, phase: phaseOver(frameFrom, ts),
       frameMs: +frameMs.toFixed(1), medianMs: +median.toFixed(2),
@@ -878,4 +885,4 @@ try {
 } catch { /* no document */ }
 emit({ type: 'armed', at: new Date().toISOString(), url: location.href, ...(isTop ? {} : { top: false }),
   ...(INC_MS > 0 ? { doc: docId, timeOrigin: performance.timeOrigin, loaf: incLoaf,
-    viewport: [globalThis.innerWidth, globalThis.innerHeight], webdriver: globalThis.navigator?.webdriver } : {}) });
+    webdriver: globalThis.navigator?.webdriver } : {}) });

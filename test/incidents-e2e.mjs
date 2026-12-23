@@ -55,6 +55,7 @@ for (const [name, url, frame] of [
   const x = scripted(boot), e = x?.evidence;
   console.log(`— ${name}\n  ${line(x)}`);
   check(code === 0 && boot?.doc.frame === frame && /startup-incident/.test(boot.doc.url), `measured the game: ${boot?.doc.frame} ${boot?.doc.url}`);
+  if (frame !== 'page') check(boot?.viewport?.[0] === 640 && boot.viewport[1] === 360, 'iframe viewport after layout');
   const mark = (n) => e?.measured.marks.find((m) => m.name === n)?.at;
   check(x?.status === 'recovered', 'it recovered');
   check(Math.abs(x?.from - mark('handoff-start')) < 60, `it begins where the page says (${x?.from} vs ${mark('handoff-start')})`);
@@ -66,7 +67,7 @@ for (const [name, url, frame] of [
   check(top?.via.at(-1)?.fn === 'gameLoop' && top.line > 1, 'with its line and its callback');
   const all = [...(s?.top ?? []), ...(s?.top ?? []).flatMap((f) => f.via)].map((f) => f.fn);
   check(!all.includes('earlyDistractor') && !all.includes('lateDistractor'), 'neither distractor outside the interval is in the evidence');
-  const sum = s ? s.jsMs + s.nativeMs + s.gcMs + s.idleMs + s.recorderMs + s.unsampledMs : 0;
+  const sum = s ? s.jsMs + s.nativeMs + s.gcMs + s.idleMs + s.recorderMs + s.wrappedGLMs + s.unsampledMs : 0;
   check(Math.abs(sum - (x?.to - x?.from)) < 2, `sampled parts sum to the interval (${sum.toFixed(1)})`);
   const m = e?.measured;
   check(m?.scripts[0]?.fn === 'gameLoop' && m.scriptMs > 0.8 * (x.to - x.from) && m.scriptMs <= x.to - x.from + 1, `measured script time, never over the interval (${m?.scripts[0]?.fn} ${m?.scriptMs})`);

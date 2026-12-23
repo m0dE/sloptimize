@@ -5,7 +5,7 @@
 // one clock: every frame's stamp, the sampler's chunks, long animation
 // frames, marks, graphics-API calls and workers. Three rules keep it honest:
 //   · SAMPLED time is an estimate and partitions the interval — named JS +
-//     native + GC + idle + the recorder + unsampled = its length. MEASURED
+//     native + GC + idle + recorder + wrapped GL + unsampled = its length. MEASURED
 //     time (long-animation-frame scripts, link calls, performance.measure)
 //     is a second view of the SAME wall time, printed apart, never added.
 //   · What merely overlaps — a busy worker, a GPU queue, a mark — is listed
@@ -18,6 +18,7 @@ import { slowIntervals, slowBar, localImprovement, fpsIn } from './slow-interval
 
 /** The injected recorder's script name (attach.mjs sourceURL): its own time is counted apart. */
 export const RECORDER_URL = 'sloptimize-recorder.js';
+export const isGLWrapper = (f) => f?.url === RECORDER_URL && f.functionName === 'sloptimizeGLCall';
 /** How long after a navigation attach keeps the raw timeline, by default. */
 export const INCIDENT_WINDOW_MS = 120_000;
 const BEFORE_MS = 2000, AFTER_MS = 3000;
@@ -39,9 +40,9 @@ export function cleanUrl(u) {
  * sample covers the time since the one before it, clipped to the interval —
  * and never more than a few sampling periods: a hole is unsampled time.
  */
-export function sampleWindow(profiles, lo, hi, intervalMs = 10, limit = 6) {
+export function sampleWindow(profiles, lo, hi, intervalMs = 10, limit = 6, glSpans = []) {
   const cap = Math.max(50, 5 * intervalMs);
-  const out = { jsMs: 0, nativeMs: 0, gcMs: 0, idleMs: 0, recorderMs: 0, unsampledMs: 0, top: [], functions: 0 };
+  const out = { jsMs: 0, nativeMs: 0, gcMs: 0, idleMs: 0, recorderMs: 0, wrappedGLMs: 0, unsampledMs: 0, top: [], functions: 0 };
   const rows = new Map();
   for (const p of profiles) {
     if (!p?.nodes || !(p.endTime / 1000 > lo) || !(p.startTime / 1000 < hi)) continue;
@@ -53,8 +54,19 @@ export function sampleWindow(profiles, lo, hi, intervalMs = 10, limit = 6) {
       const id = p.samples[i];
       t += (p.timeDeltas[i] ?? 0) / 1000;
       total.set(id, (total.get(id) ?? 0) + 1);
-      const d = Math.min(t, hi) - Math.max(last, t - cap, lo);   // V8 may order two samples backwards: `last` only rises
+      const a = Math.max(last, t - cap, lo), b = Math.min(t, hi);   // V8 may order two samples backwards: `last` only rises
       last = Math.max(last, t);
+      let d = b - a;
+      // Split only this leaf's covered interval. Never take wall time from
+      // another sample, a recorder helper or an unsampled gap.
+      if (d > 0 && glSpans.length && isGLWrapper(byId.get(id)?.callFrame)) {
+        for (const [start, end] of glSpans) {
+          if (start >= b) break;
+          const inside = overlap(a, b, start, end);
+          out.wrappedGLMs += inside;
+          d -= inside;
+        }
+      }
       if (d > 0) { ms.set(id, (ms.get(id) ?? 0) + d); kept.set(id, (kept.get(id) ?? 0) + 1); }
     }
     for (const [id, d] of ms) {
@@ -71,9 +83,9 @@ export function sampleWindow(profiles, lo, hi, intervalMs = 10, limit = 6) {
       for (const x of n.positionTicks ?? []) r.ticks.set(x.line, (r.ticks.get(x.line) ?? 0) + x.ticks * share);
     }
   }
-  const known = out.jsMs + out.nativeMs + out.gcMs + out.idleMs + out.recorderMs;
+  const known = out.jsMs + out.nativeMs + out.gcMs + out.idleMs + out.recorderMs + out.wrappedGLMs;
   out.unsampledMs = Math.max(0, hi - lo - known);
-  for (const k of Object.keys(LEAF).map((n) => LEAF[n]).concat('jsMs', 'recorderMs', 'unsampledMs')) out[k] = r1(out[k]);
+  for (const k of Object.keys(LEAF).map((n) => LEAF[n]).concat('jsMs', 'recorderMs', 'wrappedGLMs', 'unsampledMs')) out[k] = r1(out[k]);
   out.functions = rows.size;
   out.top = [...rows.values()].sort((a, b) => b.ms - a.ms).slice(0, limit).map(({ best, ticks, ...r }) => {
     const lines = hotLines(ticks, r.line);
@@ -93,6 +105,28 @@ function callers(node, parent) {
 }
 
 const overlap = (a, b, lo, hi) => Math.max(0, Math.min(b, hi) - Math.max(a, lo));
+
+/** Direct synchronous calls on the document clock, independent of sampling. */
+export function glOverlaps(doc, from, to) {
+  const hits = [];
+  for (const [at, ms, fn, stack] of doc.gpu) {
+    if (!stack) continue;
+    const overlapMs = overlap(at, at + ms, from, to);
+    if (overlapMs > 0) hits.push({ fn, at: r1(at), ms: r1(ms), overlapMs: r1(overlapMs), stack });
+  }
+  return hits.sort((a, b) => b.overlapMs - a.overlapMs);
+}
+
+// Union on the selected renderer's sampler clock. Nested calls count once.
+function glIntervals(doc, off) {
+  const spans = [];
+  for (const [at, ms] of doc.gpu.filter((r) => r[3]).sort((a, b) => a[0] - b[0])) {
+    const last = spans.at(-1), start = at + off;
+    if (last && start <= last[1]) last[1] = Math.max(last[1], start + ms);
+    else spans.push([start, start + ms]);
+  }
+  return spans;
+}
 
 /** Everything that overlaps [from, to] of one document's clock. */
 function evidenceFor(boot, doc, from, to, opts, sampleMain) {
@@ -179,6 +213,7 @@ function verdictOf(s, m, span, light) {
     if (m.scriptMs >= 0.5 * span) return { kind: 'unknown', text: `inclusive script wall time, inner work unknown (${pct(m.scriptMs)}); ${why}` };
     return { kind: 'unknown', text: `cause not established: ${why}` };
   }
+  if (s.wrappedGLMs >= 0.5 * span) return { kind: 'wrapped-gl', text: `~${pct(s.wrappedGLMs)} in wrapper samples overlapping synchronous WebGL. Includes possible waits, GPU cause unknown` };
   if (s.jsMs >= 0.5 * span) {
     // `lead`: the reader names the function (verdictText), through a map if it has one.
     return s.top[0].share >= 0.1 ? { kind: 'main-thread-js', text: `main-thread JavaScript (~${pct(s.jsMs)})`, lead: true }
@@ -186,8 +221,8 @@ function verdictOf(s, m, span, light) {
   }
   if (s.idleMs >= 0.5 * span) return { kind: 'idle', text: `the main thread was idle ~${pct(s.idleMs)} of it, not blocked by script during those samples. What it waited for (a timer, the network, a worker, the GPU or compositor) is not measured here` };
   if (s.nativeMs >= 0.5 * span) return { kind: 'native', text: `native or unnamed samples (~${pct(s.nativeMs)}: layout, paint, compile or a synchronous graphics call), which the sampler cannot name` };
-  if (s.recorderMs >= 0.25 * span) return { kind: 'recorder', text: `recorder frames account for ~${pct(s.recorderMs)} of samples, possibly inside wrapped calls. Compare cadence with --light` };
-  return { kind: 'mixed', text: `no single kind of work holds half of it (JS ~${pct(s.jsMs)}, native ~${pct(s.nativeMs)}, GC ~${pct(s.gcMs)}, idle ~${pct(s.idleMs)}, unsampled ${pct(s.unsampledMs)})` };
+  if (s.recorderMs >= 0.25 * span) return { kind: 'recorder', text: `recorder samples outside measured GL wrapper overlap cover ~${pct(s.recorderMs)}. Compare cadence with --light` };
+  return { kind: 'mixed', text: `no single kind of work holds half of it (JS ~${pct(s.jsMs)}, native ~${pct(s.nativeMs)}, GC ~${pct(s.gcMs)}, recorder ~${pct(s.recorderMs)}, wrapped GL ~${pct(s.wrappedGLMs)}, idle ~${pct(s.idleMs)}, unsampled ${pct(s.unsampledMs)})` };
 }
 
 const drew = (d) => d.frames.reduce((n, f) => n + (f[1] > 0 ? 1 : 0), 0);
@@ -241,10 +276,11 @@ export function analyzeBoot(boot, opts = {}) {
   const auto = slowBar(segs), barFps = opts.belowFps > 0 ? opts.belowFps : auto.barFps;
   const clock = boot.clocks.get(doc.sid);
   const main = boot.chunks.filter((c) => c.kind === 'main' && c.sid === doc.sid).map((c) => c.profile);
+  const off = Number.isFinite(clock) ? clock + doc.timeOrigin : NaN;
+  const glSpans = Number.isFinite(off) ? glIntervals(doc, off) : [];
   const sampleMain = (a, b, limit) => {
-    if (opts.light || clock === undefined) return null;
-    const off = clock + doc.timeOrigin;
-    return sampleWindow(main, a + off, b + off, opts.intervalMs, limit);
+    if (opts.light || !Number.isFinite(off)) return null;
+    return sampleWindow(main, a + off, b + off, opts.intervalMs, limit, glSpans);
   };
   const evidence = (a, b) => evidenceFor(boot, doc, a, b, opts, sampleMain);
   const incidents = [];
@@ -271,6 +307,7 @@ export function analyzeBoot(boot, opts = {}) {
     incidents.unshift({ kind: 'no-first-frame', status: 'unresolved', from: 0, to: end, frames: 0, worst: { from: 0, to: end, ms: r1(end), open: true, sampled: null },
       fps: { before: null, during: 0, after: null }, evidence: evidence(0, end), phases: phasesIn(doc.phases, 0, end) });
   }
+  for (const { worst } of incidents) worst.slowWebGL = glOverlaps(doc, worst.from, worst.to);
   // The page could animate and the game did not draw: its own pacing, not a blocked thread.
   const drawn = rows.filter((r) => r[1] > 0).map((r) => r[0]), drawGaps = [];
   if (drawn.length >= 10) for (const seg of segmentsOf(drawn)) for (const x of slowIntervals(seg, barFps)) {
@@ -290,7 +327,7 @@ export function analyzeBoot(boot, opts = {}) {
   // Whole seconds only: the last, partial one would read as a drop.
   for (let s = 0; (s + 1) * 1000 <= end && s < 60; s++) perSecond.push(isHidden(s * 1000, Math.min(end, s * 1000 + 1000)) ? null : rows.reduce((n, [t]) => n + (t >= s * 1000 && t < s * 1000 + 1000 ? 1 : 0), 0));
   return {
-    viewport: doc.viewport, webdriver: doc.webdriver,
+    viewport: Array.isArray(doc.viewport) && doc.viewport.length === 2 && doc.viewport.every((n) => Number.isFinite(n) && n > 0) ? doc.viewport : null, webdriver: doc.webdriver,
     captureMode: opts.light ? 'light' : 'full', drawFrames: drawn.length,
     thresholdSource: opts.belowFps > 0 ? 'explicit' : 'automatic-24-to-30',
     confidence: { cadence: 'rAF timestamps', samples: opts.light ? 'disabled' : clock === undefined ? 'unmapped' : main.length ? 'estimated' : 'missing', cause: 'unproven' },
@@ -332,6 +369,7 @@ export function createIncidentLog({ windowMs = INCIDENT_WINDOW_MS, ...opts } = {
       const d = find((x) => x.id === rec.doc);
       if (!d) return;
       for (const [k, max] of Object.entries(LISTS)) for (const row of rec[k] ?? []) { if (d[k].length < max) d[k].push(row); else d.dropped++; }
+      if (rec.viewport !== undefined) d.viewport = rec.viewport;
       if (rec.canvases !== undefined) d.canvases = rec.canvases;
       if (rec.dropped) d.dropped += rec.dropped;
       if (typeof rec.end === 'number') d.end = rec.end;
@@ -370,14 +408,18 @@ const fps = (x) => (x === null ? '—' : `${x}`);
 
 /** An interval's verdict, naming the function that leads it. */
 export function verdictText(e, nameOf = (f) => f.fn) {
-  if (!e.verdict.lead) return e.verdict.text;
+  if (!e.verdict.lead) {
+    const entry = e.measured?.scripts?.[0];
+    return entry && e.verdict.kind === 'unknown' ? `${e.verdict.text}. Long frame entry point: ${nameOf(entry)}` : e.verdict.text;
+  }
   const t = e.sampled.top[0], cb = t.via.at(-1);
   return `${e.verdict.text}, ${t.share >= 0.5 ? 'most of it in' : 'largest sampled leaf'} ${nameOf(t)}${t.fn === '(anonymous)' && t.url ? ` at ${t.url.split('/').pop()}:${t.line}` : ''}${cb ? ` under ${nameOf(cb)}` : ''}`;
 }
 /** One line per incident, for `report`. */
 export function incidentSummary(x) {
   const state = { recovered: `recovered at ${sec(x.to)}`, unresolved: `UNRESOLVED when the recording ended at ${sec(x.to)}`, interrupted: `cut short at ${sec(x.to)}: the tab was hidden` }[x.status];
-  return `${sec(x.from)} → ${state} (${dur(x.to - x.from)})`;
+  const gl = x.worst?.slowWebGL?.[0];
+  return `${sec(x.from)} → ${state} (${dur(x.to - x.from)})${gl ? `, worst gap overlaps ${gl.fn} for ${dur(gl.overlapMs)} wall` : ''}`;
 }
 
 /**
@@ -413,14 +455,14 @@ export function incidentLines(result, { maps = [] } = {}) {
         out.push(`       ${i + 1}. ~${dur(f.ms)} ${share(f.ms, span)}  ${where(f)} ${nameOf(f)}${f.via.map((v) => ` ${v.skipped ? '← … ' : ''}← ${nameOf(v)} ${where(v)}`).join('')}${hot}`);
       });
       const listed = s.top.filter((f) => f.share >= 0.02).reduce((n, f) => n + f.ms, 0);
-      out.push(`       other JS ~${dur(Math.max(0, s.jsMs - listed))} · native/unnamed ~${dur(s.nativeMs)} · GC ~${dur(s.gcMs)} · idle ~${dur(s.idleMs)} · recorder ~${dur(s.recorderMs)} · unsampled ${dur(s.unsampledMs)}`);
+      out.push(`       other JS ~${dur(Math.max(0, s.jsMs - listed))} · native/unnamed ~${dur(s.nativeMs)} · GC ~${dur(s.gcMs)} · idle ~${dur(s.idleMs)} · wrapped GL overlap ~${dur(s.wrappedGLMs ?? 0)} · recorder ~${dur(s.recorderMs)} · unsampled ${dur(s.unsampledMs)}`);
     }
     if (m.scripts.length || m.longFrameMs || m.longTaskMs) {
       out.push(`     MEASURED (the same time seen again — do not add to the above): ${m.source === 'longtask' ? `long tasks ${dur(m.longTaskMs)}` : `long frames ${dur(m.longFrameMs)}, of it scripts ${dur(m.scriptMs)}, style/layout/paint/other ${dur(m.otherMs)}`}${m.forcedLayoutMs >= 1 ? ` (forced layout inside scripts ${dur(m.forcedLayoutMs)})` : ''}`);
       for (const r of m.scripts) {
         out.push(`       entry point, inclusive ${dur(r.ms)} ×${r.count} (longest ${dur(r.longestMs)})  ${where(r)} ${nameOf(r)}${r.invoker && r.invoker !== r.url ? `  [${r.invoker}]` : ''}`);
         const w = r.overlappingSamples;
-        out.push(`         largest overlap: ${w?.top.length ? w.top.map((f) => nameOf(f) + ' ' + where(f) + ' ~' + dur(f.ms)).join(', ') : 'inner work unknown'}${w ? ' · native/unnamed ~' + dur(w.nativeMs) + ' · unsampled ' + dur(w.unsampledMs) : ''}`);
+        out.push(`         largest overlap: ${w?.top.length ? w.top.map((f) => nameOf(f) + ' ' + where(f) + ' ~' + dur(f.ms)).join(', ') : 'inner work unknown'}${w ? ' · wrapped GL overlap ~' + dur(w.wrappedGLMs ?? 0) + ' · native/unnamed ~' + dur(w.nativeMs) + ' · unsampled ' + dur(w.unsampledMs) : ''}`);
       }
     }
     if (m.gpuCalls.length) out.push(`     graphics calls (inside script time): ${m.gpuCalls.map((g) => `${g.fn} ×${g.count} ${dur(g.ms)}`).join(' · ')}`);
@@ -447,6 +489,7 @@ export function incidentLines(result, { maps = [] } = {}) {
       if (gain) out.push(`     local improvement at ${sec(gain.from)}: ${gain.beforeFps} → ≥${gain.sustainedFps} fps for ≥1s, threshold recovery unconfirmed`);
       const w = x.worst;
       out.push(`     worst gap: ${dur(w.ms)}${w.open ? ' and still open' : ''} at ${sec(w.from)}–${sec(w.to)}${w.sampled ? `, leading sampled leaf ${nameOf(w.sampled)} ${where(w.sampled)} (~${dur(w.sampled.ms)})` : ''}`);
+      for (const g of (w.slowWebGL ?? []).slice(0, 3)) out.push(`       ${g.fn}: ${dur(g.overlapMs)} of ${dur(g.ms)} wall overlaps gap · ${g.stack[0] || 'entry location unavailable'}`);
       show(x.evidence, x.to - x.from);
     });
     for (const g of b.drawGaps.slice(0, 3)) out.push(`  NOT DRAWING  ${sec(g.from)} → ${sec(g.to)}: the page could animate (${fps(g.rafFps)} fps) but the game drew ${g.drawnFps} frames/s${g.idleShare !== null ? `, main thread ~${Math.round(100 * g.idleShare)}% idle` : ''} — possible pacing, a wait or rendering on demand, cause unknown`);
