@@ -993,6 +993,65 @@ line. Hitch and pattern lines, written mid-run with V8's bare name, are
 named from the run file's qualified rows when `report` prints them. A run qualified this way compares against an older one by
 the old bare name only where the name was not shared.
 
+### 3.22 The incident timeline — sustained low fps from navigation
+
+A hitch is one frame out of line with its neighbours, so a slow startup can
+hold none (§3.1's relative arm needs a fast median, its absolute arm a
+200 ms frame). The timeline has its own rule (slow-intervals.js):
+
+- **Slow** is under a bar in fps: half of the run's own good rate (the upper
+  quartile of its seconds), held between 24 and 30; `--below-fps` replaces
+  it. An interval opens where the rate over the next 500 ms is under the
+  bar, at a slow frame (a lone hitch before the stretch is not its start).
+- **Recovered** is the end of the last slow frame after which the rate holds
+  for 1 s, with no slow stretch in it and no frame over 250 ms. Otherwise it
+  is `unresolved` when the recording ends, or `interrupted` when the tab is
+  hidden. A frame still open at the end counts, as open.
+- **Navigation → first frame** is a wait, reported apart; it is never fps.
+- **Before / after** are up to 2 s and 3 s beside the interval; none is `—`.
+
+**Evidence**, all of it cut to the interval:
+
+| | what it is | how it may be read |
+|---|---|---|
+| sampled | the 10 ms sampler, clipped at both ends; a sample stands for at most 50 ms | an ESTIMATE; JS + native + GC + idle + recorder + unsampled = the interval |
+| measured | long-animation-frame scripts (Chromium 123+; long tasks before), `linkProgram`/pipeline calls, marks and measures | durations of the SAME time: never added to the sampled rows |
+| overlapping | worker threads' busy time, WebGPU submit→done over 50 ms | in parallel; never named as the cause |
+
+The verdict names JavaScript only when it holds half of the interval, and is
+`cause not established` when over half was unsampled and no measured script
+covers it. An idle main thread is said as idle: what it waited for is not
+measured, so no GPU, network or worker is blamed.
+
+**Which document.** The recorder runs in every frame. The one that drew the
+most (WebGL/WebGPU) is the game; the rest are listed. An iframe in another
+process gets the recorder before its first script and a sampler of its own
+(at most 8). Each document's clock goes through `performance.timeOrigin` and
+its own process's sampler mapping; unmapped, it has no sampled evidence and
+the output says so. In the ledger, a child frame's hitches carry the page's
+clock, and once a child frame draws, the page's duplicates of the same
+stalls are not written. A hitch in another process is written as
+`unattributed: 'other-process'` — its evidence is in the timeline.
+
+**Not drawing.** The browser can animate while a game draws rarely (its own
+timer, a wait, rendering on demand). That is a separate line with the main
+thread's idle share. A page with no draw calls is told its fps are the
+browser's, not a game's.
+
+**Bounds.** Raw rows are kept for one window after each navigation (120 s
+under attach, the `--duration` for the verb, at most 600 s), for the current
+and previous navigation, with caps on every list; past it the page's cost is
+one comparison a frame. URLs in the file carry no query, hash or
+credentials. It is written first when the stop begins, so a page blocked for
+good still leaves its timeline.
+
+**Limits.** Chromium only. A page blocked for good cannot be sampled: the
+interval is right and the cause is `not established`. Draws from a worker or
+a 2D canvas are not counted. A same-thread iframe's scripts come from the
+page's list. The Electron in-app attach has no timeline yet. Tier 1 has
+`recorder.incidents()`: the same intervals off its ring (~600 frames), asked
+for and never sent, without causes.
+
 ## 4. Census and attribution
 
 ### 4.1 Static census (`census.json`)

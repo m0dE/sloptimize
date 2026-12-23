@@ -313,6 +313,38 @@ target goes away.
 Limits, stated: Chromium-only; minified bundles attribute to minified names
 unless you serve sourcemaps; entity-level attribution needs tier 1+.
 
+## What blocked the start, and when it recovered
+
+A startup that runs at 7 fps for three seconds may hold no hitch at all:
+its frames are each under the absolute bar, and together they are the
+median. One command records from navigation and prints the timeline — no
+notes, no keyframes, no trace:
+
+```bash
+npx sloptimize incidents --launch http://localhost:3000 --headless [--duration 15] [--map dist/game.js.map]
+```
+
+```
+http://localhost:3000/game.html — iframe (own process), chosen because it draws the most frames
+  fps by second: 40 7 5 10 60 55 60
+  INCIDENT 1  0.91 s → recovered at 3.96 s (3.05 s)
+     fps: before 48.8 · during 6.6 · after 58.3
+     worst gap: 450 ms at 2.01 s–2.46 s, mostly terrainHandoff src/terrain.ts:18 (~418 ms)
+     → main-thread JavaScript (~85%), most of it in terrainHandoff under gameLoop
+     main thread, SAMPLED (an estimate; these rows add up to the interval):
+       1. ~2.52 s 83%  src/terrain.ts:18 terrainHandoff ← gameLoop src/main.ts:34
+       other JS ~87 ms · native/unnamed ~59 ms · GC ~351 ms · idle ~7 ms · recorder ~7 ms · unsampled 20 ms
+     MEASURED (the same time seen again — do not add to the above): long frames 3.03 s, of it scripts 3.01 s, …
+```
+
+It finds the game inside an embedding page, in its own process or not
+(`--frame <part of its URL>` overrides the choice), and says when the tab
+was hidden, when the page animated but the game did not draw, and when it
+cannot name a cause. `sloptimize incidents` alone reprints the last
+timeline (above: abridged, file names illustrative). A plain `attach` keeps the same timeline for the first 120 s
+after each navigation (`--no-incidents` turns it off) and `report` prints
+its one-line summary. It all stays in `.sloptimize/incidents/` (SPEC §3.22).
+
 ## Higher fidelity: the in-page feed (tier 1)
 
 One call per frame from wherever your loop already reads `renderer.info`:

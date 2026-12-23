@@ -17,6 +17,12 @@ The playbook, in order:
    host-attributed (the host's own instrument named the span — `attributed`
    on the record says which; that name IS the workload, go straight to it).
    The record's `evidence` string says why the guess exists.
+   "It is slow to start" / "low fps, then fine" is not a hitch: run
+   `sloptimize incidents --launch <url> --headless` — start, worst gap,
+   recovery, and the ranked file:line evidence inside it. SAMPLED rows are
+   estimates that sum to the interval; MEASURED rows are the same time
+   again, never added. `idle`, `cause not established` and `overlapping`
+   lines name no culprit: do not turn them into one.
 3. `sloptimize census` — per-entity meshes/triangles/materials/shadow
    casters, plus the closed hint vocabulary (instancing-candidate,
    material-dedup-candidate, oversized-texture, undisposed-suspect,

@@ -104,6 +104,62 @@ function readThree() {
 const gpu = { draws: 0, triangles: 0, creates: 0, uploadKB: 0 };
 let sessionCreates = 0;
 
+// ── The incident timeline's raw half (SPEC §3.22) ──────────────────────────
+// Every frame's stamp, long animation frames, marks, phase and visibility
+// changes for the first `incidentMs` after navigation, sent in half-second
+// batches to the node side, which finds the slow intervals and what overlaps
+// them. A push per frame while the window is open, nothing after. Each
+// document says who it is: an embedded game and the page around it both run
+// this, on two clocks.
+const INC_MS = (typeof __sloptimizeOpts !== 'undefined' && +__sloptimizeOpts.incidentMs) || 0;
+const INC_BATCH_MS = 500, INC_ROWS = 1000;
+const docId = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
+const isTop = globalThis.parent === undefined || globalThis.parent === globalThis;
+let inc = INC_MS > 0 ? {} : null, incAt = 0, incDropped = 0;
+const incObservers = [];
+let incLoaf = false;
+function incNote(kind, row) {
+  if (inc === null) return;
+  const list = (inc[kind] ??= []);
+  if (list.length < INC_ROWS) list.push(row); else incDropped++;
+}
+function incFlush(end) {
+  if (inc === null) return;
+  // Entries the browser has queued but not delivered yet.
+  for (const [o, take] of incObservers) { try { take(o.takeRecords()); } catch { /* gone */ } }
+  const rec = { type: 'incident-log', doc: docId, ...inc };
+  try { rec.canvases = document.querySelectorAll('canvas').length; } catch { /* no document */ }
+  if (incDropped) { rec.dropped = incDropped; incDropped = 0; }
+  if (end !== undefined) rec.end = +end.toFixed(1);
+  inc = {};
+  emit(rec);
+}
+/** The window closed: the last batch, and nothing is collected any more. */
+function incClose(at) {
+  incFlush(at);
+  inc = null;
+  for (const [o] of incObservers) { try { o.disconnect(); } catch { /* gone */ } }
+}
+if (inc !== null) {
+  const r1 = (x) => +(+x || 0).toFixed(1), url = (u) => String(u ?? '').slice(0, 300);
+  const observe = (type, take) => {
+    try {
+      if (!PerformanceObserver.supportedEntryTypes?.includes(type)) return false;
+      const o = new PerformanceObserver((l) => take(l.getEntries()));
+      o.observe({ type, buffered: true });
+      incObservers.push([o, take]);
+      return true;
+    } catch { return false; }
+  };
+  incLoaf = observe('long-animation-frame', (es) => {
+    for (const e of es) incNote('loaf', [r1(e.startTime), r1(e.duration), r1(e.blockingDuration), r1(e.renderStart), r1(e.styleAndLayoutStart),
+      (e.scripts ?? []).slice(0, 20).map((s) => [r1(s.startTime), r1(s.duration), url(s.invoker), s.invokerType, url(s.sourceURL), String(s.sourceFunctionName ?? '').slice(0, 80), s.sourceCharPosition ?? -1, r1(s.forcedStyleAndLayoutDuration)])]);
+  });
+  if (!incLoaf) observe('longtask', (es) => { for (const e of es) incNote('longs', [r1(e.startTime), r1(e.duration)]); });
+  for (const type of ['mark', 'measure']) observe(type, (es) => { for (const e of es) incNote('marks', [type, String(e.name).slice(0, 80), r1(e.startTime), r1(e.duration)]); });
+  try { incNote('vis', [0, document.visibilityState]); } catch { /* no document */ }
+}
+
 function emit(obj) {
   // Stamped here, not at each call site: per-site stamping is how gpu-create,
   // gpu-queue-lag, wrap-error and armed all went out with no phase, and a
@@ -146,6 +202,7 @@ try {
         try { return orig.apply(this, a); }
         finally {
           const ms = performance.now() - t0;
+          incNote('gpu', [+t0.toFixed(1), +ms.toFixed(2), fn]);
           // The creation LEDGER: rare, so a stack per creation is affordable,
           // and it is the engine-free answer to "who compiled this?" —
           // sourcemapped, it names the construction site.
@@ -184,6 +241,7 @@ try {
         const t0 = performance.now();
         try { this.onSubmittedWorkDone().then(() => {
           const ms = performance.now() - t0;
+          if (ms > 50) incNote('gpu', [+t0.toFixed(1), +ms.toFixed(1), 'queue']);
           if (ms > 50) emit({ type: 'gpu-queue-lag', at: new Date().toISOString(), ms: +ms.toFixed(1) });
         }); } catch { /* fine */ }
       }
@@ -248,8 +306,10 @@ try {
         const t0 = performance.now();
         try { return link.apply(this, a); }
         finally {
+          const ms = +(performance.now() - t0).toFixed(2);
+          incNote('gpu', [+t0.toFixed(1), ms, 'linkProgram']);
           if (sessionCreates <= 500) {
-            emit({ type: 'gpu-create', at: new Date().toISOString(), fn: 'linkProgram', ms: +(performance.now() - t0).toFixed(2),
+            emit({ type: 'gpu-create', at: new Date().toISOString(), fn: 'linkProgram', ms,
               stack: (new Error().stack || '').split('\n').slice(2, 7).join('\n') });
           }
         }
@@ -395,6 +455,7 @@ try {
       const ended = openSpan;
       openSpan = newSpan(p);
       phaseLog.push([openSpan.t0, p]);
+      incNote('phases', [+openSpan.t0.toFixed(1), p ?? null]);
       if (phaseLog.length > 16) phaseLog.shift();
       // The unnamed boot span is only worth a record when the host hung something on it.
       if (ended.phase !== undefined || ended.scale || ended.sections) emit(spanRecord(ended, false, openSpan));
@@ -463,6 +524,7 @@ globalThis.__sloptimizeKnob = function (name, set) {
 // Attach calls this as it stops: the last ticks and the open span are not lost.
 globalThis.__sloptimizeFlush = function () {
   flushTicks(); snapshotSpan();
+  incFlush(performance.now());
   // The last window's sim tick marks (they otherwise ride the next profile record).
   const t = takeSimTicks();
   if (t) emit({ type: 'sim-ticks', at: new Date().toISOString(), ticks: t, tier: 0 });
@@ -631,6 +693,13 @@ function updatePacing() {
 // ── The frame loop: detection lives HERE (SPEC v2 §2) ───────────────────────
 function tick(ts) {
   requestAnimationFrame(tick);
+  if (inc !== null) {
+    if (ts > INC_MS) incClose(INC_MS);
+    else {
+      incNote('frames', [+ts.toFixed(2), gpu.draws]);
+      if (ts - incAt >= INC_BATCH_MS) { incAt = ts; incFlush(); }
+    }
+  }
   if (lastRaf < 0) { lastRaf = ts; return; }
   const frameMs = ts - lastRaf, frameFrom = lastRaf;
   lastRaf = ts;
@@ -752,6 +821,7 @@ requestAnimationFrame(tick);
 // rAF entirely; without this the first frame back would report the whole
 // hidden span as one hitch. Re-seed the clock on either edge.
 try {
-  document.addEventListener('visibilitychange', () => { lastRaf = -1; flushTicks(); });
+  document.addEventListener('visibilitychange', () => { lastRaf = -1; flushTicks(); incNote('vis', [+performance.now().toFixed(1), document.visibilityState]); });
 } catch { /* no document */ }
-emit({ type: 'armed', at: new Date().toISOString(), url: location.href });
+emit({ type: 'armed', at: new Date().toISOString(), url: location.href, ...(isTop ? {} : { top: false }),
+  ...(INC_MS > 0 ? { doc: docId, timeOrigin: performance.timeOrigin, loaf: incLoaf } : {}) });

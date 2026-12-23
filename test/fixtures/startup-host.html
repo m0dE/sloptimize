@@ -1,0 +1,12 @@
+<!doctype html><title>game host page</title><body style="margin:0">
+<h1>Play</h1>
+<script>
+// A portal page that embeds the game, as an embedding site does: ?game=<url>
+// (another origin puts it in another process) — the host itself draws nothing.
+setTimeout(() => {
+  const f = document.createElement('iframe');
+  f.width = 640; f.height = 360;
+  f.src = new URLSearchParams(location.search).get('game');
+  document.body.append(f);
+}, 300);
+</script></body>
